@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import re
@@ -19,11 +20,200 @@ from backend.config import (
     transcribe_clip_words,
 )
 from backend.schemas.render import RenderBatchRequest, RenderSettingsModel
+from backend.services import render_cache
+from backend.video.audio_snap import find_pause_trims, shift_words
+from backend.services.caption_parser import words_for_range
+from backend.utils.text import is_twitch_url, extract_twitch_info, get_twitch_canonical_url, canonical_video_url, extract_video_id
 
 RENDER_BATCHES: Dict[str, Dict[str, Any]] = {}
 BATCH_REQUESTS: Dict[str, RenderBatchRequest] = {}
 # Concurrency gate: serialize video rendering (1 active render job at a time) to prevent CPU starvation on low-spec servers
 _RENDER_SEMAPHORE = asyncio.Semaphore(1)
+
+# Several clips of one batch can render at once, so each batch tracks a set of processes.
+ACTIVE_BATCH_PROCESSES: Dict[str, set] = {}
+RENDER_CACHE_DIR = EXPORTS_DIR / ".render_cache"
+# Trim clip edges into the nearest audio pause (set CHEATCLIP_AUDIO_SNAP=0 to disable).
+AUDIO_SNAP_ENABLED = os.getenv("CHEATCLIP_AUDIO_SNAP", "1").strip() != "0"
+
+
+# video_id -> caption lines with per-word timings (json3). One fetch per video,
+# shared by every clip of a batch and later batches; [] means "none available".
+_CAPTION_WORD_LINES: Dict[str, List[Dict[str, Any]]] = {}
+_CAPTION_WORD_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+async def caption_word_lines(
+    target_url: str,
+    cookies_content: Optional[str] = None,
+    language: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Caption lines that carry word timings, fetched from the video's json3 track.
+
+    The analysis transcript can come from a source without word timings (the
+    transcript API tiers), which left "captions" subtitles falling back to
+    Whisper. This fetches the json3 track once per video when that happens.
+    """
+    if is_twitch_url(target_url or ""):
+        return []
+    vid = extract_video_id(target_url or "")
+    if not vid:
+        return []
+    if vid in _CAPTION_WORD_LINES:
+        return _CAPTION_WORD_LINES[vid]
+    lock = _CAPTION_WORD_LOCKS.setdefault(vid, asyncio.Lock())
+    async with lock:
+        if vid not in _CAPTION_WORD_LINES:
+            lines: List[Dict[str, Any]] = []
+            try:
+                from backend.services.youtube_service import fetch_transcript_ytdlp
+                from backend.utils.proxy import get_proxy_url
+                fetched = await asyncio.to_thread(
+                    fetch_transcript_ytdlp, vid, get_proxy_url(), cookies_content, language
+                )
+                if fetched and any(line.get("words") for line in fetched):
+                    lines = fetched
+            except Exception as e:
+                logger.warning(f"Caption word timings unavailable for {vid}: {e}")
+            _CAPTION_WORD_LINES[vid] = lines
+    return _CAPTION_WORD_LINES[vid]
+
+
+def batch_concurrency(settings: Optional[RenderSettingsModel]) -> int:
+    """How many clips of one batch render at the same time.
+
+    NVENC/QSV handle two sessions comfortably, AMF and Media Foundation are
+    serial-only, and CPU encoding scales with cores (each libx264 job uses 2
+    threads). CHEATCLIP_RENDER_CONCURRENCY overrides the choice.
+    """
+    override = os.getenv("CHEATCLIP_RENDER_CONCURRENCY", "").strip()
+    if override.isdigit() and int(override) > 0:
+        return min(8, int(override))
+    from backend.video_engine import resolve_encoder, usable_encoder
+    codec, _ = usable_encoder(*resolve_encoder((settings.hardware_accel if settings else None) or "auto"))
+    if codec in ("h264_amf", "h264_mf"):
+        return 1
+    if codec in ("h264_nvenc", "h264_qsv"):
+        return 2
+    cores = os.cpu_count() or 2
+    return max(1, min(3, cores // 4))
+ACTIVE_BATCH_TASKS: Dict[str, asyncio.Task] = {}
+CANCELLED_BATCH_IDS: set = set()
+
+
+def kill_process_tree(pid: int):
+    """Cleanly terminates a process and all its child subprocesses (FFmpeg, yt-dlp)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+        else:
+            try:
+                import signal
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+    except Exception as e:
+        logger.warning(f"Error terminating process {pid}: {e}")
+
+
+def register_batch_process(batch_id: str, proc: subprocess.Popen):
+    ACTIVE_BATCH_PROCESSES.setdefault(batch_id, set()).add(proc)
+
+
+def unregister_batch_process(batch_id: str, proc: Optional[subprocess.Popen] = None):
+    procs = ACTIVE_BATCH_PROCESSES.get(batch_id)
+    if procs is None:
+        return
+    if proc is None:
+        # Drop processes that have finished; running ones stay cancellable.
+        for p in list(procs):
+            if p.poll() is not None:
+                procs.discard(p)
+    else:
+        procs.discard(proc)
+    if not procs:
+        ACTIVE_BATCH_PROCESSES.pop(batch_id, None)
+
+
+def is_batch_cancelled(batch_id: str) -> bool:
+    return batch_id in CANCELLED_BATCH_IDS
+
+
+def cancel_batch_rendering(batch_id: str) -> bool:
+    """Terminates active render subprocesses and flags the batch as cancelled."""
+    CANCELLED_BATCH_IDS.add(batch_id)
+    logger.info(f"Cancellation initiated for batch {batch_id}")
+
+    # 1. Kill every active subprocess of the batch
+    for proc in list(ACTIVE_BATCH_PROCESSES.pop(batch_id, set()) or []):
+        logger.info(f"Terminating active render process {proc.pid} for batch {batch_id}")
+        kill_process_tree(proc.pid)
+
+    # 2. Cancel asyncio task if running
+    task = ACTIVE_BATCH_TASKS.get(batch_id)
+    if task and not task.done():
+        logger.info(f"Cancelling active asyncio task for batch {batch_id}")
+        task.cancel()
+
+    # 3. Update in-memory batch state immediately so UI updates right away
+    batch = RENDER_BATCHES.get(batch_id)
+    if batch:
+        batch["overall_status"] = "cancelled"
+        batch["error_message"] = "Render process was cancelled by the user."
+        for clip in batch.get("clips", []):
+            if clip.get("status") in ["pending", "downloading", "transcribing", "rendering"]:
+                clip["status"] = "cancelled"
+                clip["error_message"] = "Cancelled by user"
+        save_render_batches()
+
+    return True
+
+BATCH_STATE_FILE = TEMP_DIR / "render_batches_state.json"
+
+
+def save_render_batches():
+    """Safely saves active/completed batches to disk to survive server reloads."""
+    try:
+        data = {}
+        for b_id, b_data in list(RENDER_BATCHES.items()):
+            data[b_id] = {
+                "batch_id": b_data.get("batch_id"),
+                "total_clips": b_data.get("total_clips"),
+                "current_clip_index": b_data.get("current_clip_index"),
+                "overall_status": b_data.get("overall_status"),
+                "clips": b_data.get("clips", []),
+                "zip_url": b_data.get("zip_url"),
+                "is_merged": b_data.get("is_merged", False),
+                "merged_segments_count": b_data.get("merged_segments_count")
+            }
+        with open(BATCH_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+    except Exception as e:
+        logger.debug(f"Failed to persist batch states: {e}")
+
+
+def load_render_batches():
+    """Loads previously saved batches on server startup."""
+    if not BATCH_STATE_FILE.exists():
+        return
+    try:
+        if BATCH_STATE_FILE.stat().st_size == 0:
+            return
+        with open(BATCH_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                for b_id, b_data in data.items():
+                    if b_id not in RENDER_BATCHES:
+                        if b_data.get("overall_status") == "running":
+                            b_data["overall_status"] = "interrupted"
+                        RENDER_BATCHES[b_id] = b_data
+    except Exception as e:
+        logger.debug(f"Failed to load batch states: {e}")
+
+
+load_render_batches()
 
 
 async def render_single_batch_clip(
@@ -41,16 +231,52 @@ async def render_single_batch_clip(
         return
 
     clip_status = batch["clips"][idx]
+    if is_batch_cancelled(batch_id):
+        clip_status["status"] = "cancelled"
+        clip_status["error_message"] = "Cancelled by user"
+        return
+
     clip_status["status"] = "downloading"
     clip_status["progress_percent"] = 15
+    clip_status["current_step"] = 1
+    clip_status["total_steps"] = 4
+    clip_status["step_name"] = "Ambil Bahan"
+    clip_status["step_progress"] = 20
+    clip_status["step_detail"] = "Mengambil video bahan sumber..."
     clip_status["error_message"] = None
     clip_status["error"] = None
 
     raw_path = None
     ass_path = None
     title_overlay_path = None
+    out_path = None
 
     try:
+        # 0. Same clip + same settings rendered before: reuse that file.
+        cache_key = render_cache.render_cache_key(
+            target_url, clip, settings.model_dump(), transcript, total_clips
+        )
+        cached = render_cache.lookup(RENDER_CACHE_DIR, cache_key, is_valid_mp4)
+        if cached:
+            out_filename = f"clip_{idx+1}_{batch_id}.mp4"
+            out_path = str(EXPORTS_DIR / out_filename)
+            render_cache.materialize(cached, out_path)
+            base_title = (clip.get("custom_title") or clip.get("title_suggestion") or clip.get("title") or f"Clip {idx+1}").strip()
+            clip_status.setdefault("title", base_title)
+            clip_status.setdefault("base_title", base_title)
+            clip_status["status"] = "completed"
+            clip_status["progress_percent"] = 100
+            clip_status["current_step"] = 4
+            clip_status["total_steps"] = 4
+            clip_status["step_name"] = "Selesai"
+            clip_status["step_progress"] = 100
+            clip_status["step_detail"] = "Memakai hasil render sebelumnya (pengaturan sama)."
+            clip_status["download_url"] = f"/api/download-rendered/{out_filename}"
+            clip_status["output_path"] = out_path
+            clip_status["from_cache"] = True
+            logger.info(f"Render cache hit for clip {idx} in batch {batch_id}")
+            return
+
         # 1. Download
         start_t = float(clip.get("start_time", 0.0))
         end_t = float(clip.get("end_time", start_t + 30.0))
@@ -62,8 +288,20 @@ async def render_single_batch_clip(
             start_t,
             end_t,
             seg_filename,
-            cookies_content
+            cookies_content,
+            lambda p: register_batch_process(batch_id, p)
         )
+        unregister_batch_process(batch_id)
+
+        if is_batch_cancelled(batch_id):
+            clip_status["status"] = "cancelled"
+            clip_status["error_message"] = "Cancelled by user"
+            if raw_path and os.path.exists(raw_path):
+                try:
+                    os.unlink(raw_path)
+                except Exception:
+                    pass
+            return
 
         if not raw_path or not os.path.exists(raw_path) or not is_valid_mp4(raw_path):
             raise RuntimeError(
@@ -71,9 +309,21 @@ async def render_single_batch_clip(
                 "Network lag interrupted the download. Please retry rendering this clip."
             )
 
+        # 1b. Snap the edges into the nearest audio pause (trim only, up to 0.35s each).
+        trim_start, trim_end = (0.0, 0.0)
+        if AUDIO_SNAP_ENABLED:
+            trim_start, trim_end = await asyncio.to_thread(find_pause_trims, raw_path)
+            if trim_start or trim_end:
+                logger.info(f"Clip {idx}: snapped to audio pauses (-{trim_start:.2f}s start, -{trim_end:.2f}s end)")
+
         # 2. Transcribe & Generate Subtitles / Title (.ass)
         clip_status["status"] = "transcribing"
         clip_status["progress_percent"] = 40
+        clip_status["current_step"] = 2
+        clip_status["total_steps"] = 4
+        clip_status["step_name"] = "Aset & Subtitle"
+        clip_status["step_progress"] = 50
+        clip_status["step_detail"] = "Sinkronisasi dialog subtitle & memuat tipografi font..."
 
         display_title = None
         base_title = (
@@ -97,7 +347,7 @@ async def render_single_batch_clip(
         clip_status["base_title"] = base_title
 
         skip_ass_title = False
-        duration_sec = max(1.0, end_t - start_t)
+        duration_sec = max(1.0, end_t - start_t - trim_start - trim_end)
 
         # Check if title has emoji -> render transparent color emoji PNG overlay
         if display_title and settings.title_position != "none" and has_emoji(display_title):
@@ -122,7 +372,8 @@ async def render_single_batch_clip(
                     streamer_preset=settings.streamer_preset or "none",
                     title_font_name=settings.title_font or settings.caption_font or "Outfit",
                     title_font_size_px=settings.title_font_size_px,
-                    title_text_case=settings.title_text_case or settings.text_case or "uppercase"
+                    title_text_case=settings.title_text_case or settings.text_case or "uppercase",
+                    title_x_percent=getattr(settings, "title_x_percent", 50.0)
                 )
                 if rendered_overlay and os.path.exists(rendered_overlay):
                     title_overlay_path = rendered_overlay
@@ -132,22 +383,49 @@ async def render_single_batch_clip(
                 logger.warning(f"Could not render color emoji title overlay: {ex}")
                 skip_ass_title = False
 
-        if settings.caption_style != "none" or (display_title and settings.title_position != "none" and not skip_ass_title):
+        # Detect language from transcript or video context
+        target_lang = None
+        if transcript:
+            try:
+                from backend.utils.text import detect_transcript_language
+                detected = detect_transcript_language(transcript[:50], display_title or "")
+                if detected and detected.get("code") in ("id", "en"):
+                    target_lang = detected["code"]
+            except Exception:
+                pass
+
+        # Check if subtitles are actively enabled (must be enabled AND not set to style 'none')
+        subtitles_active = bool(getattr(settings, "subtitles_enabled", True)) and (settings.caption_style != "none")
+
+        if subtitles_active or (display_title and settings.title_position != "none" and not skip_ass_title):
             words = []
-            if settings.caption_style != "none":
-                words = await asyncio.to_thread(
-                    transcribe_clip_words,
-                    raw_path,
-                    transcript,
-                    start_t,
-                    end_t
-                )
+            if subtitles_active:
+                if (getattr(settings, "subtitle_source", None) or "whisper") == "captions":
+                    # Word timings from the captions are relative to start_t, like Whisper's.
+                    words = words_for_range(transcript or [], start_t, end_t)
+                    if not words:
+                        clip_status["step_detail"] = "Mengambil timing kata dari caption YouTube..."
+                        word_lines = await caption_word_lines(target_url, cookies_content, target_lang)
+                        words = words_for_range(word_lines, start_t, end_t)
+                    if words:
+                        clip_status["step_detail"] = "Memakai timing kata dari caption video (tanpa Whisper)..."
+                if not words:
+                    words = await asyncio.to_thread(
+                        transcribe_clip_words,
+                        raw_path,
+                        transcript,
+                        start_t,
+                        end_t,
+                        target_lang
+                    )
+                if trim_start or trim_end:
+                    words = shift_words(words, trim_start, duration_sec)
             ass_filename = f"{batch_id}_clip_{idx}.ass"
             ass_path = str(TEMP_DIR / ass_filename)
             await asyncio.to_thread(
                 generate_ass_file,
-                words=words,
-                style_preset=settings.caption_style,
+                words=words if subtitles_active else [],
+                style_preset=settings.caption_style if subtitles_active else "none",
                 font_name=settings.caption_font or "Outfit",
                 output_ass_path=ass_path,
                 target_aspect_ratio=settings.aspect_ratio,
@@ -167,15 +445,37 @@ async def render_single_batch_clip(
                 title_font_name=settings.title_font or settings.caption_font or "Outfit",
                 font_size_px=settings.font_size_px,
                 title_font_size_px=settings.title_font_size_px,
-                title_text_case=settings.title_text_case or settings.text_case or "uppercase"
+                title_text_case=settings.title_text_case or settings.text_case or "uppercase",
+                title_x_percent=getattr(settings, "title_x_percent", 50.0),
+                subtitle_offset_seconds=getattr(settings, "subtitle_offset_seconds", 0.0)
             )
 
         # 3. Render Final Vertical MP4
+        if is_batch_cancelled(batch_id):
+            clip_status["status"] = "cancelled"
+            clip_status["error_message"] = "Cancelled by user"
+            if raw_path and os.path.exists(raw_path):
+                try:
+                    os.unlink(raw_path)
+                except Exception:
+                    pass
+            return
+
         clip_status["status"] = "rendering"
-        clip_status["progress_percent"] = 70
+        clip_status["progress_percent"] = 50
+        clip_status["current_step"] = 3
+        clip_status["total_steps"] = 4
+        clip_status["step_name"] = "Render FFmpeg"
+        clip_status["step_progress"] = 10
+        clip_status["step_detail"] = "Memproses filtergraph 9:16 & encoding hardware..."
 
         out_filename = f"clip_{idx+1}_{batch_id}.mp4"
         out_path = str(EXPORTS_DIR / out_filename)
+
+        def _on_single_clip_progress(frac: float):
+            clip_status["progress_percent"] = min(98, int(50.0 + frac * 48.0))
+            clip_status["step_progress"] = min(100, int(frac * 100))
+            clip_status["step_detail"] = f"Encoding video frame ({int(frac * 100)}%)..."
 
         await asyncio.to_thread(
             render_clip_to_mp4,
@@ -209,18 +509,58 @@ async def render_single_batch_clip(
             hook_sfx_volume=float((settings.hook_sfx_volume if settings.hook_sfx_volume is not None else 100.0) / 100.0),
             original_audio_volume=float((settings.original_audio_volume if settings.original_audio_volume is not None else 100.0) / 100.0),
             hardware_accel=settings.hardware_accel or "auto",
-            title_y_percent=settings.title_y_percent
+            title_y_percent=settings.title_y_percent,
+            crop_x_percent=getattr(settings, "crop_x_percent", None),
+            title_x_percent=getattr(settings, "title_x_percent", 50.0),
+            progress_callback=_on_single_clip_progress,
+            on_process_spawned=lambda p: register_batch_process(batch_id, p),
+            source_offset=trim_start,
+            source_duration=duration_sec if (trim_start or trim_end) else None,
         )
+        unregister_batch_process(batch_id)
+
+        if is_batch_cancelled(batch_id):
+            clip_status["status"] = "cancelled"
+            clip_status["error_message"] = "Cancelled by user"
+            if out_path and os.path.exists(out_path):
+                try:
+                    os.unlink(out_path)
+                except Exception:
+                    pass
+            return
 
         if not os.path.exists(out_path) or not is_valid_mp4(out_path):
             raise RuntimeError("Rendered MP4 file is incomplete or missing. Please retry rendering.")
 
         clip_status["status"] = "completed"
         clip_status["progress_percent"] = 100
+        clip_status["current_step"] = 4
+        clip_status["total_steps"] = 4
+        clip_status["step_name"] = "Selesai"
+        clip_status["step_progress"] = 100
+        clip_status["step_detail"] = "Klip berhasil dirender & disimpan!"
         clip_status["download_url"] = f"/api/download-rendered/{out_filename}"
         clip_status["output_path"] = out_path
+        render_cache.store(RENDER_CACHE_DIR, cache_key, out_path)
 
     except Exception as e:
+        if is_batch_cancelled(batch_id):
+            logger.info(f"Render clip {idx} in batch {batch_id} cancelled.")
+            clip_status["status"] = "cancelled"
+            clip_status["error_message"] = "Cancelled by user"
+            clip_status["error"] = "Cancelled by user"
+            if raw_path and os.path.exists(raw_path):
+                try:
+                    os.unlink(raw_path)
+                except Exception:
+                    pass
+            if out_path and os.path.exists(out_path):
+                try:
+                    os.unlink(out_path)
+                except Exception:
+                    pass
+            return
+
         logger.error(f"Error rendering clip {idx} in batch {batch_id}: {e}")
         clip_status["status"] = "error"
         err_msg = str(e)
@@ -248,6 +588,11 @@ def update_batch_summary_and_zip(batch_id: str, settings: RenderSettingsModel):
     """
     batch = RENDER_BATCHES.get(batch_id)
     if not batch:
+        return
+
+    if is_batch_cancelled(batch_id) or batch.get("overall_status") == "cancelled":
+        batch["overall_status"] = "cancelled"
+        save_render_batches()
         return
 
     # Generate/update ZIP bundle for the batch with title-based filenames and duplicate handling
@@ -293,6 +638,8 @@ def update_batch_summary_and_zip(batch_id: str, settings: RenderSettingsModel):
         batch["overall_status"] = "completed"
         batch["warning_message"] = None
 
+    save_render_batches()
+
 
 async def render_merged_batch_clips(
     batch_id: str,
@@ -307,6 +654,11 @@ async def render_merged_batch_clips(
         return
 
     clip_status = batch["clips"][0]
+    if is_batch_cancelled(batch_id):
+        clip_status["status"] = "cancelled"
+        clip_status["error_message"] = "Cancelled by user"
+        return
+
     clip_status["status"] = "downloading"
     clip_status["progress_percent"] = 10
     clip_status["error_message"] = None
@@ -316,11 +668,17 @@ async def render_merged_batch_clips(
     raw_merged_path: Optional[str] = None
     ass_path: Optional[str] = None
     title_overlay_path: Optional[str] = None
+    out_path: Optional[str] = None
 
     try:
         total_segments = len(clips)
         # 1. Download / slice each segment
         for i, seg in enumerate(clips):
+            if is_batch_cancelled(batch_id):
+                clip_status["status"] = "cancelled"
+                clip_status["error_message"] = "Cancelled by user"
+                return
+
             clip_status["progress_percent"] = 10 + int((i / max(1, total_segments)) * 25)
             s_t = float(seg.get("start_time", 0.0))
             e_t = float(seg.get("end_time", s_t + 30.0))
@@ -331,8 +689,16 @@ async def render_merged_batch_clips(
                 s_t,
                 e_t,
                 part_filename,
-                cookies_content
+                cookies_content,
+                lambda p: register_batch_process(batch_id, p)
             )
+            unregister_batch_process(batch_id)
+
+            if is_batch_cancelled(batch_id):
+                clip_status["status"] = "cancelled"
+                clip_status["error_message"] = "Cancelled by user"
+                return
+
             if not p_path or not os.path.exists(p_path) or not is_valid_mp4(p_path):
                 raise RuntimeError(
                     f"Segment #{i+1} ({s_t:.1f}s - {e_t:.1f}s) is incomplete or corrupted. Please retry rendering."
@@ -340,6 +706,11 @@ async def render_merged_batch_clips(
             part_paths.append(p_path)
 
         # 2. Concatenate raw video segments
+        if is_batch_cancelled(batch_id):
+            clip_status["status"] = "cancelled"
+            clip_status["error_message"] = "Cancelled by user"
+            return
+
         clip_status["status"] = "transcribing"
         clip_status["progress_percent"] = 40
 
@@ -362,28 +733,51 @@ async def render_merged_batch_clips(
                 "-map", "[v]", "-map", "[a]",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
                 "-c:a", "aac", "-b:a", "192k",
-                "-avoid_negative_ts", "make_zero",
                 "-movflags", "+faststart",
                 raw_merged_path
             ]
             concat_timeout = max(180, total_segments * 60)
             logger.info(f"Concatenating {len(part_paths)} segments into {raw_merged_path}")
-            await asyncio.to_thread(subprocess.run, concat_cmd, check=True, timeout=concat_timeout)
+            concat_p = subprocess.Popen(concat_cmd)
+            register_batch_process(batch_id, concat_p)
+            try:
+                await asyncio.to_thread(concat_p.communicate, timeout=concat_timeout)
+            finally:
+                unregister_batch_process(batch_id)
+
+            if is_batch_cancelled(batch_id):
+                clip_status["status"] = "cancelled"
+                clip_status["error_message"] = "Cancelled by user"
+                return
+            if concat_p.returncode != 0:
+                raise RuntimeError("Failed to concatenate video segments")
 
         # 3. Transcribe & generate time-shifted subtitles
+        target_lang = None
+        if transcript:
+            try:
+                from backend.utils.text import detect_transcript_language
+                detected = detect_transcript_language(transcript[:50])
+                if detected and detected.get("code") in ("id", "en"):
+                    target_lang = detected["code"]
+            except Exception:
+                pass
+
         total_duration_sec = 0.0
         merged_words = []
+        subtitles_active = bool(getattr(settings, "subtitles_enabled", True)) and (settings.caption_style != "none")
         for i, seg in enumerate(clips):
             s_t = float(seg.get("start_time", 0.0))
             e_t = float(seg.get("end_time", s_t + 30.0))
             seg_dur = max(0.1, e_t - s_t)
-            if settings.caption_style != "none":
+            if subtitles_active:
                 seg_words = await asyncio.to_thread(
                     transcribe_clip_words,
                     part_paths[i],
                     transcript,
                     s_t,
-                    e_t
+                    e_t,
+                    target_lang
                 )
                 for w in seg_words:
                     w_copy = dict(w)
@@ -421,7 +815,8 @@ async def render_merged_batch_clips(
                     streamer_preset=settings.streamer_preset or "none",
                     title_font_name=settings.title_font or settings.caption_font or "Outfit",
                     title_font_size_px=settings.title_font_size_px,
-                    title_text_case=settings.title_text_case or settings.text_case or "uppercase"
+                    title_text_case=settings.title_text_case or settings.text_case or "uppercase",
+                    title_x_percent=getattr(settings, "title_x_percent", 50.0)
                 )
                 if rendered_overlay and os.path.exists(rendered_overlay):
                     title_overlay_path = rendered_overlay
@@ -460,13 +855,21 @@ async def render_merged_batch_clips(
             )
 
         # 4. Render Final Single MP4
+        if is_batch_cancelled(batch_id):
+            clip_status["status"] = "cancelled"
+            clip_status["error_message"] = "Cancelled by user"
+            return
+
         clip_status["status"] = "rendering"
-        clip_status["progress_percent"] = 65
+        clip_status["progress_percent"] = 55
 
         clean_safe_title = re.sub(r'[\\/*?:"<>|]', "", clip_status.get("base_title") or "highlight_compilation")
         clean_safe_title = clean_safe_title.replace(" ", "_")[:40] or "compilation"
         out_filename = f"compilation_{clean_safe_title}_{batch_id}.mp4"
         out_path = str(EXPORTS_DIR / out_filename)
+
+        def _on_compilation_progress(frac: float):
+            clip_status["progress_percent"] = min(98, int(55.0 + frac * 43.0))
 
         await asyncio.to_thread(
             render_clip_to_mp4,
@@ -500,18 +903,45 @@ async def render_merged_batch_clips(
             hook_sfx_volume=float((settings.hook_sfx_volume if settings.hook_sfx_volume is not None else 100.0) / 100.0),
             original_audio_volume=float((settings.original_audio_volume if settings.original_audio_volume is not None else 100.0) / 100.0),
             hardware_accel=settings.hardware_accel or "auto",
-            title_y_percent=settings.title_y_percent
+            title_y_percent=settings.title_y_percent,
+            crop_x_percent=getattr(settings, "crop_x_percent", None),
+            title_x_percent=getattr(settings, "title_x_percent", 50.0),
+            progress_callback=_on_compilation_progress,
+            on_process_spawned=lambda p: register_batch_process(batch_id, p)
         )
+        unregister_batch_process(batch_id)
+
+        if is_batch_cancelled(batch_id):
+            clip_status["status"] = "cancelled"
+            clip_status["error_message"] = "Cancelled by user"
+            if out_path and os.path.exists(out_path):
+                try:
+                    os.unlink(out_path)
+                except Exception:
+                    pass
+            return
 
         if not os.path.exists(out_path) or not is_valid_mp4(out_path):
             raise RuntimeError("Merged MP4 file is incomplete or missing. Please retry rendering.")
 
         clip_status["status"] = "completed"
         clip_status["progress_percent"] = 100
+        clip_status["current_step"] = 4
+        clip_status["total_steps"] = 4
+        clip_status["step_name"] = "Selesai"
+        clip_status["step_progress"] = 100
+        clip_status["step_detail"] = "Klip berhasil dirender & disimpan!"
         clip_status["download_url"] = f"/api/download-rendered/{out_filename}"
         clip_status["output_path"] = out_path
 
     except Exception as e:
+        if is_batch_cancelled(batch_id):
+            logger.info(f"Merged batch {batch_id} cancelled.")
+            clip_status["status"] = "cancelled"
+            clip_status["error_message"] = "Cancelled by user"
+            clip_status["error"] = "Cancelled by user"
+            return
+
         logger.error(f"Error rendering merged batch {batch_id}: {e}")
         clip_status["status"] = "error"
         err_msg = str(e)
@@ -532,59 +962,126 @@ async def render_merged_batch_clips(
                 pass
 
 
+async def render_clips_concurrently(
+    batch_id: str,
+    indices: List[int],
+    clips: List[Dict[str, Any]],
+    settings: RenderSettingsModel,
+    target_url: str,
+    transcript: Optional[List[Dict[str, Any]]],
+    cookies_content: Optional[str],
+) -> None:
+    """Render the given clips of a batch, several at a time (see batch_concurrency)."""
+    batch = RENDER_BATCHES.get(batch_id)
+    if batch is None:
+        return
+    limit = batch_concurrency(settings)
+    gate = asyncio.Semaphore(limit)
+    finished = 0
+    total = len(indices)
+    logger.info(f"Batch {batch_id}: rendering {total} clip(s), {limit} at a time")
+
+    async def run(idx: int) -> None:
+        nonlocal finished
+        async with gate:
+            if is_batch_cancelled(batch_id):
+                return
+            await render_single_batch_clip(
+                batch_id=batch_id,
+                idx=idx,
+                clip=clips[idx],
+                settings=settings,
+                target_url=target_url,
+                transcript=transcript,
+                total_clips=len(clips),
+                cookies_content=cookies_content,
+            )
+        finished += 1
+        # The UI shows "processing clip N of M" from this index.
+        batch["current_clip_index"] = min(max(0, len(clips) - 1), finished)
+
+    valid = [i for i in indices if 0 <= i < len(clips)]
+    await asyncio.gather(*(run(i) for i in valid))
+
+
 async def process_batch_rendering(batch_id: str, request: RenderBatchRequest):
     async with _RENDER_SEMAPHORE:
         batch = RENDER_BATCHES.get(batch_id)
-        if not batch:
+        if not batch or is_batch_cancelled(batch_id):
             return
 
-        clips = request.clips
-        settings = request.settings
+        curr_t = asyncio.current_task()
+        if curr_t:
+            ACTIVE_BATCH_TASKS[batch_id] = curr_t
 
-        # Normalize video URL for history or direct URL
-        target_url = (request.video_url or "").strip()
-        if not target_url:
-            if request.video_id and (request.video_id.startswith("gdrive_") or request.video_id.startswith("upload_")):
-                target_url = f"/api/video/{request.video_id}"
-            elif request.video_id:
-                target_url = f"https://www.youtube.com/watch?v={request.video_id}"
-        elif not target_url.startswith("http") and not target_url.startswith("/api/video/"):
-            if request.video_id and (request.video_id.startswith("gdrive_") or request.video_id.startswith("upload_")):
-                target_url = f"/api/video/{request.video_id}"
-            elif request.video_id:
-                target_url = f"https://www.youtube.com/watch?v={request.video_id}"
-            else:
+        try:
+            clips = request.clips
+            settings = request.settings
+
+            # Normalize video URL for history or direct URL
+            target_url = (request.video_url or "").strip()
+            if "yt_audio_" in target_url:
+                match_yt = re.search(r'yt_audio_([a-zA-Z0-9_-]{11})', target_url)
+                if match_yt:
+                    target_url = f"https://www.youtube.com/watch?v={match_yt.group(1)}"
+            elif request.video_id and (request.video_id.startswith("gdrive_") or request.video_id.startswith("upload_")):
+                if not target_url.startswith("/api/video/"):
+                    target_url = f"/api/video/{request.video_id}"
+            elif request.video_id and is_twitch_url(request.video_id):
+                tw_info = extract_twitch_info(request.video_id)
+                target_url = get_twitch_canonical_url(tw_info) if tw_info else request.video_id
+            elif target_url and is_twitch_url(target_url):
+                tw_info = extract_twitch_info(target_url)
+                target_url = get_twitch_canonical_url(tw_info) if tw_info else target_url
+            elif not target_url:
+                if request.video_id:
+                    target_url = f"https://www.youtube.com/watch?v={request.video_id}"
+            elif not target_url.startswith("http") and not target_url.startswith("/api/video/"):
                 target_url = f"https://www.youtube.com/watch?v={target_url}"
 
-        cookies_content = getattr(request, "cookies", None)
-        is_merged = bool(settings and getattr(settings, "render_mode", "separate") == "merged")
-        if is_merged:
-            batch["current_clip_index"] = 0
-            await render_merged_batch_clips(
-                batch_id=batch_id,
-                clips=clips,
-                settings=settings,
-                target_url=target_url,
-                transcript=request.transcript,
-                cookies_content=cookies_content
-            )
-            batch["current_clip_index"] = 1
-        else:
-            for idx, clip in enumerate(clips):
-                batch["current_clip_index"] = idx
-                await render_single_batch_clip(
+            cookies_content = getattr(request, "cookies", None)
+            is_merged = bool(settings and getattr(settings, "render_mode", "separate") == "merged")
+            if is_merged:
+                batch["current_clip_index"] = 0
+                await render_merged_batch_clips(
                     batch_id=batch_id,
-                    idx=idx,
-                    clip=clip,
+                    clips=clips,
                     settings=settings,
                     target_url=target_url,
                     transcript=request.transcript,
-                    total_clips=len(clips),
                     cookies_content=cookies_content
                 )
-                batch["current_clip_index"] = idx + 1
+                batch["current_clip_index"] = 1
+            else:
+                batch["current_clip_index"] = 0
+                await render_clips_concurrently(
+                    batch_id, list(range(len(clips))), clips, settings,
+                    target_url, request.transcript, cookies_content,
+                )
 
-        update_batch_summary_and_zip(batch_id, settings)
+            if is_batch_cancelled(batch_id):
+                batch["overall_status"] = "cancelled"
+                batch["error_message"] = "Render process was cancelled by the user."
+                for c in batch.get("clips", []):
+                    if c.get("status") in ["pending", "downloading", "transcribing", "rendering"]:
+                        c["status"] = "cancelled"
+                        c["error_message"] = "Cancelled by user"
+                save_render_batches()
+                return
+
+            update_batch_summary_and_zip(batch_id, settings)
+        except asyncio.CancelledError:
+            logger.info(f"Batch {batch_id} cancelled via asyncio task cancellation")
+            batch["overall_status"] = "cancelled"
+            batch["error_message"] = "Render process was cancelled by the user."
+            for c in batch.get("clips", []):
+                if c.get("status") in ["pending", "downloading", "transcribing", "rendering"]:
+                    c["status"] = "cancelled"
+                    c["error_message"] = "Cancelled by user"
+            save_render_batches()
+        finally:
+            ACTIVE_BATCH_TASKS.pop(batch_id, None)
+            ACTIVE_BATCH_PROCESSES.pop(batch_id, None)
 
 
 async def process_batch_retry(batch_id: str, clip_indices: List[int]):
@@ -595,49 +1092,68 @@ async def process_batch_retry(batch_id: str, clip_indices: List[int]):
             logger.error(f"Cannot retry batch {batch_id}: batch or request data not found")
             return
 
-        batch["overall_status"] = "running"
-        clips = request.clips
-        settings = request.settings
-        target_url = (request.video_url or "").strip()
-        if not target_url:
-            if request.video_id and (request.video_id.startswith("gdrive_") or request.video_id.startswith("upload_")):
-                target_url = f"/api/video/{request.video_id}"
-            elif request.video_id:
-                target_url = f"https://www.youtube.com/watch?v={request.video_id}"
-        elif not target_url.startswith("http") and not target_url.startswith("/api/video/"):
-            if request.video_id and (request.video_id.startswith("gdrive_") or request.video_id.startswith("upload_")):
-                target_url = f"/api/video/{request.video_id}"
-            elif request.video_id:
-                target_url = f"https://www.youtube.com/watch?v={request.video_id}"
-            else:
+        CANCELLED_BATCH_IDS.discard(batch_id)
+        curr_t = asyncio.current_task()
+        if curr_t:
+            ACTIVE_BATCH_TASKS[batch_id] = curr_t
+
+        try:
+            batch["overall_status"] = "running"
+            clips = request.clips
+            settings = request.settings
+            target_url = (request.video_url or "").strip()
+            if "yt_audio_" in target_url:
+                match_yt = re.search(r'yt_audio_([a-zA-Z0-9_-]{11})', target_url)
+                if match_yt:
+                    target_url = f"https://www.youtube.com/watch?v={match_yt.group(1)}"
+            elif request.video_id and (request.video_id.startswith("gdrive_") or request.video_id.startswith("upload_")):
+                if not target_url.startswith("/api/video/"):
+                    target_url = f"/api/video/{request.video_id}"
+            elif not target_url:
+                if request.video_id:
+                    target_url = f"https://www.youtube.com/watch?v={request.video_id}"
+            elif not target_url.startswith("http") and not target_url.startswith("/api/video/"):
                 target_url = f"https://www.youtube.com/watch?v={target_url}"
 
-        cookies_content = getattr(request, "cookies", None)
-        is_merged = bool(batch.get("is_merged")) or bool(settings and getattr(settings, "render_mode", "separate") == "merged")
-        if is_merged:
-            batch["current_clip_index"] = 0
-            await render_merged_batch_clips(
-                batch_id=batch_id,
-                clips=clips,
-                settings=settings,
-                target_url=target_url,
-                transcript=request.transcript,
-                cookies_content=cookies_content
-            )
-            batch["current_clip_index"] = 1
-        else:
-            for idx in clip_indices:
-                if 0 <= idx < len(clips):
-                    batch["current_clip_index"] = idx
-                    await render_single_batch_clip(
-                        batch_id=batch_id,
-                        idx=idx,
-                        clip=clips[idx],
-                        settings=settings,
-                        target_url=target_url,
-                        transcript=request.transcript,
-                        total_clips=len(clips),
-                        cookies_content=cookies_content
-                    )
+            cookies_content = getattr(request, "cookies", None)
+            is_merged = bool(batch.get("is_merged")) or bool(settings and getattr(settings, "render_mode", "separate") == "merged")
+            if is_merged:
+                batch["current_clip_index"] = 0
+                await render_merged_batch_clips(
+                    batch_id=batch_id,
+                    clips=clips,
+                    settings=settings,
+                    target_url=target_url,
+                    transcript=request.transcript,
+                    cookies_content=cookies_content
+                )
+                batch["current_clip_index"] = 1
+            else:
+                await render_clips_concurrently(
+                    batch_id, list(clip_indices), clips, settings,
+                    target_url, request.transcript, cookies_content,
+                )
 
-        update_batch_summary_and_zip(batch_id, settings)
+            if is_batch_cancelled(batch_id):
+                batch["overall_status"] = "cancelled"
+                batch["error_message"] = "Render process was cancelled by the user."
+                for c in batch.get("clips", []):
+                    if c.get("status") in ["pending", "downloading", "transcribing", "rendering"]:
+                        c["status"] = "cancelled"
+                        c["error_message"] = "Cancelled by user"
+                save_render_batches()
+                return
+
+            update_batch_summary_and_zip(batch_id, settings)
+        except asyncio.CancelledError:
+            logger.info(f"Retry for batch {batch_id} cancelled via asyncio task cancellation")
+            batch["overall_status"] = "cancelled"
+            batch["error_message"] = "Render process was cancelled by the user."
+            for c in batch.get("clips", []):
+                if c.get("status") in ["pending", "downloading", "transcribing", "rendering"]:
+                    c["status"] = "cancelled"
+                    c["error_message"] = "Cancelled by user"
+            save_render_batches()
+        finally:
+            ACTIVE_BATCH_TASKS.pop(batch_id, None)
+            ACTIVE_BATCH_PROCESSES.pop(batch_id, None)

@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from backend.config import COOKIES_PATH, ROOT_COOKIES_PATH, TEMP_DIR, _base_dir, logger
+from backend.config import COOKIES_PATH, ROOT_COOKIES_PATH, TEMP_DIR, UPLOADS_DIR, _base_dir, logger
 
 
 def get_dir_size_and_count(dir_path) -> Tuple[int, int]:
@@ -71,6 +71,8 @@ def clear_temp_files() -> dict:
                     if is_protected_cookie(item):
                         logger.info(f"Preserving protected cookie file: {item}")
                         continue
+                    if item.name == "uploads":
+                        continue
 
                     if item.is_file() or item.is_symlink():
                         sz = item.stat().st_size
@@ -97,8 +99,9 @@ def clear_temp_files() -> dict:
                     logger.warning(f"Could not delete temp item {item}: {e}")
         d.mkdir(parents=True, exist_ok=True)
 
-    # Ensure frames directory inside TEMP_DIR exists
+    # Ensure frames and uploads directories inside TEMP_DIR exist
     (TEMP_DIR / "frames").mkdir(parents=True, exist_ok=True)
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
     cleared_mb = round(cleared_bytes / (1024 * 1024), 2)
     formatted = f"{cleared_mb} MB" if cleared_mb < 1024 else f"{round(cleared_mb / 1024, 2)} GB"
@@ -372,3 +375,48 @@ def trigger_detached_restart(delay: float = 2.5):
         close_fds=True
     )
     logger.info(f"Detached restart runner spawned with delay={delay}s")
+
+
+def get_ytdlp_version_info() -> dict:
+    """Returns the currently installed yt-dlp version."""
+    try:
+        from yt_dlp.version import __version__ as version
+    except Exception:
+        try:
+            import yt_dlp
+            version = getattr(yt_dlp, "__version__", "unknown")
+        except Exception as e:
+            version = f"Error: {e}"
+    return {
+        "version": version,
+        "is_server": is_server_environment(),
+        "allow_update": is_update_allowed()
+    }
+
+
+def update_ytdlp_package() -> dict:
+    """Safely upgrades yt-dlp using python -m pip install --upgrade yt-dlp."""
+    if not is_update_allowed():
+        return {
+            "success": False,
+            "message": "Updating packages via API is disabled in server mode for safety."
+        }
+    try:
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        import yt_dlp
+        import yt_dlp.version
+        import importlib
+        importlib.reload(yt_dlp)
+        importlib.reload(yt_dlp.version)
+        new_version = getattr(yt_dlp.version, "__version__", "unknown")
+        return {
+            "success": res.returncode == 0,
+            "version": new_version,
+            "output": res.stdout[:500] if res.stdout else res.stderr[:500]
+        }
+    except Exception as e:
+        return {
+            "success": False,
+            "message": str(e)
+        }

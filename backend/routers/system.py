@@ -1,5 +1,6 @@
 import logging
 import os
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -14,10 +15,12 @@ from backend.services.system_service import (
     clear_temp_files,
     get_current_git_info,
     get_temp_storage_summary,
+    get_ytdlp_version_info,
     is_server_environment,
     is_update_allowed,
     run_git_command,
     trigger_detached_restart,
+    update_ytdlp_package,
 )
 
 router = APIRouter(tags=["System"])
@@ -40,7 +43,7 @@ def verify_admin_access(
     if not provided and authorization and authorization.startswith("Bearer "):
         provided = authorization[7:].strip()
 
-    if provided != admin_key:
+    if not secrets.compare_digest(provided, admin_key):
         raise HTTPException(status_code=401, detail="Unauthorized: Invalid or missing administrator API key")
     return True
 
@@ -69,7 +72,13 @@ async def clear_temp_folder(authorized: bool = Depends(verify_admin_access)):
 @router.post("/api/cleanup-expired-temp")
 async def cleanup_expired_temp(max_age_hours: int = 1, authorized: bool = Depends(verify_admin_access)):
     """Deletes temporary frame images and slices older than max_age_hours."""
-    return cleanup_expired_temp_files(max_age_hours=max_age_hours)
+    if not is_update_allowed():
+        raise HTTPException(
+            status_code=403,
+            detail="Manual server-side cleanup is disabled in server mode for safety."
+        )
+    safe_hours = max(1, min(int(max_age_hours), 8760))
+    return cleanup_expired_temp_files(max_age_hours=safe_hours)
 
 
 @router.post("/api/auto-cleanup")
@@ -79,9 +88,16 @@ async def api_trigger_auto_cleanup(
     authorized: bool = Depends(verify_admin_access)
 ):
     """Manually triggers dual-mode auto-cleanup (Option 1: TTL + Option 2: Quota)."""
+    if not is_update_allowed():
+        raise HTTPException(
+            status_code=403,
+            detail="Manual server-side cleanup is disabled in server mode for safety."
+        )
+    safe_age = max(60, min(int(max_age_seconds), 86400 * 30))
+    safe_gb = max(0.5, min(float(max_storage_gb), 500.0))
     return auto_cleanup_expired_files(
-        max_age_seconds=max_age_seconds,
-        max_storage_bytes=int(max_storage_gb * 1024 * 1024 * 1024)
+        max_age_seconds=safe_age,
+        max_storage_bytes=int(safe_gb * 1024 * 1024 * 1024)
     )
 
 
@@ -244,3 +260,20 @@ async def api_restart_app(authorized: bool = Depends(verify_admin_access)):
         "status": "restarting",
         "message": "Cheat Clip PRO is restarting..."
     }
+
+
+@router.get("/api/system/ytdlp")
+def api_get_ytdlp_info():
+    """Returns installed yt-dlp version information."""
+    return get_ytdlp_version_info()
+
+
+@router.post("/api/system/ytdlp/update")
+def api_update_ytdlp(authorized: bool = Depends(verify_admin_access)):
+    """Upgrades yt-dlp to latest version to ensure YouTube player signature extraction stays up to date."""
+    if not is_update_allowed():
+        raise HTTPException(
+            status_code=403,
+            detail="Package updates via API are disabled in server / Docker environments."
+        )
+    return update_ytdlp_package()

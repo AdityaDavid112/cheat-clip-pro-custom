@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { ArrowLeft, ArrowRight } from 'lucide-react';
 import { useLanguage } from '../locales';
 import type {
   ViralClip,
@@ -13,6 +14,7 @@ import type {
   FontSizeOption,
   TextCaseOption
 } from '../types';
+import { getFontWeightForFamily, getFontFamilyWithFallback, wrapTitleSmart } from '../services/captionUtils';
 
 interface ClipStudioModalProps {
   isOpen: boolean;
@@ -81,6 +83,7 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
       titleText,
       titlePosition,
       titleFontSize,
+      subtitlesEnabled: captionStyle !== 'none',
       captionStyle,
       captionFont,
       fontSize,
@@ -97,23 +100,7 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
 
   const formatTitlePreview = (rawText: string, style: TextCaseOption): string => {
     const text = applyLetterCase(rawText, style);
-    if (text.length > 24) {
-      const mid = Math.floor(text.length / 2);
-      const leftSpace = text.lastIndexOf(' ', mid);
-      const rightSpace = text.indexOf(' ', mid);
-      let splitIdx = -1;
-      if (leftSpace !== -1 && rightSpace !== -1) {
-        splitIdx = (mid - leftSpace < rightSpace - mid) ? leftSpace : rightSpace;
-      } else if (leftSpace !== -1) {
-        splitIdx = leftSpace;
-      } else if (rightSpace !== -1) {
-        splitIdx = rightSpace;
-      }
-      if (splitIdx !== -1) {
-        return text.substring(0, splitIdx) + '\n' + text.substring(splitIdx + 1);
-      }
-    }
-    return text;
+    return wrapTitleSmart(text, 20).formatted;
   };
 
   // Preview dimensions for the wireframe mock
@@ -127,7 +114,7 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
         {/* Header */}
         <div className="studio-modal-header">
           <div className="studio-header-title">
-            <div className="studio-icon-badge">🎬</div>
+            <div className="studio-icon-badge">&gt;_</div>
             <div>
               <div className="studio-title-row">
                 <h2>{t.studio.heading}</h2>
@@ -250,19 +237,20 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                       </div>
                       <div className="pill-group framing-pills" style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
                         {[
-                          { id: 'auto', label: t.studio.framingAuto || '🤖 AI Auto' },
-                          { id: 'center', label: t.studio.framingCenter || '🎯 Center (50%)' },
-                          { id: 'left', label: t.studio.framingLeft || '⬅️ Left Focus (35%)' },
-                          { id: 'right', label: t.studio.framingRight || '➡️ Right Focus (65%)' },
+                          { id: 'auto', label: t.studio.framingAuto || 'AI Auto (Face & Object)' },
+                          { id: 'center', label: t.studio.framingCenter || 'Center (50%)' },
+                          { id: 'left', icon: <ArrowLeft size={13} />, label: t.studio.framingLeft || 'Left Focus (35%)' },
+                          { id: 'right', icon: <ArrowRight size={13} />, label: t.studio.framingRight || 'Right Focus (65%)' },
                         ].map(opt => (
                           <button
                             key={opt.id}
                             type="button"
                             className={`pill-btn ${facecamPosition === opt.id ? 'active' : ''}`}
-                            style={{ fontSize: '0.75rem', padding: '0.3rem 0.65rem' }}
+                            style={{ fontSize: '0.75rem', padding: '0.35rem 0.65rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
                             onClick={() => setFacecamPosition(opt.id as FacecamPosition)}
                           >
-                            {opt.label}
+                            {opt.icon}
+                            <span>{opt.label.replace(/^[⬅️←<\->\s]+/, '')}</span>
                           </button>
                         ))}
                       </div>
@@ -399,7 +387,7 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                   {t.studio.strictlyOneLine}
                 </span>
               </label>
-              <div className="caption-styles-grid">
+              <div className="caption-styles-grid" style={{ fontFamily: captionFont }}>
                 <button
                   type="button"
                   className={`caption-style-card viral-pop ${captionStyle === 'viral_pop' ? 'active' : ''}`}
@@ -509,7 +497,11 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                           type="button"
                           className={`pill-btn ${captionFont === font ? 'active' : ''}`}
                           onClick={() => setCaptionFont(font)}
-                          style={{ fontFamily: font, fontSize: '0.78rem' }}
+                          style={{
+                            fontFamily: getFontFamilyWithFallback(font),
+                            fontSize: '0.78rem',
+                            fontWeight: getFontWeightForFamily(font) as any,
+                          }}
                         >
                           {font}
                         </button>
@@ -622,7 +614,7 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                           {clip.title_suggestion || clip.title}
                         </span>
                         <span className="batch-clip-ts">
-                          ⏱️ {Math.floor(clip.start_time / 60)}:{(clip.start_time % 60).toFixed(0).padStart(2, '0')} -{' '}
+                           {Math.floor(clip.start_time / 60)}:{(clip.start_time % 60).toFixed(0).padStart(2, '0')} -{' '}
                           {Math.floor(clip.end_time / 60)}:{(clip.end_time % 60).toFixed(0).padStart(2, '0')} (
                           {(clip.end_time - clip.start_time).toFixed(0)}s)
                         </span>
@@ -688,12 +680,12 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                             </svg>
                             <span className="pip-skeleton-text">CAM</span>
                           </div>
-                          <div className="wireframe-pip-badge">🔴 CAM</div>
+                          <div className="wireframe-pip-badge">[*] CAM</div>
                         </div>
                       )}
                       {streamerPreset === 'split_top_cam' && (
                         <div className="wireframe-gameplay-badge">
-                          🎮 GAMEPLAY ({aspectRatio})
+                          // GAMEPLAY ({aspectRatio})
                         </div>
                       )}
                     </div>
@@ -715,21 +707,33 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                       })(),
                     }}
                   >
-                    <span
-                      className="wireframe-title-text"
-                      style={{
-                        fontFamily: captionFont,
-                        fontSize: (titleFontSize || fontSize) === 'small' ? '0.66rem' : (titleFontSize || fontSize) === 'big' ? '0.88rem' : '0.74rem',
-                        lineHeight: 1.25,
-                        whiteSpace: 'pre-line',
-                        textAlign: 'center',
-                        background: 'transparent',
-                        boxShadow: 'none',
-                        border: 'none',
-                      }}
-                    >
-                      {formatTitlePreview(titleText || 'YOUR VIRAL HOOK TITLE', textCase)}
-                    </span>
+                    {(() => {
+                      const formatted = formatTitlePreview(titleText || 'YOUR VIRAL HOOK TITLE', textCase);
+                      const lines = formatted.split('\n').filter(Boolean);
+                      return (
+                        <span
+                          className="wireframe-title-text"
+                          style={{
+                            fontFamily: captionFont,
+                            fontSize: (titleFontSize || fontSize) === 'small' ? '0.66rem' : (titleFontSize || fontSize) === 'big' ? '0.88rem' : '0.74rem',
+                            lineHeight: 1.25,
+                            textAlign: 'center',
+                            background: 'transparent',
+                            boxShadow: 'none',
+                            border: 'none',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'center',
+                          }}
+                        >
+                          {lines.map((l, idx) => (
+                            <span key={idx} style={{ display: 'block', whiteSpace: 'nowrap', textAlign: 'center' }}>
+                              {l}
+                            </span>
+                          ))}
+                        </span>
+                      );
+                    })()}
                   </div>
                 )}
 
@@ -750,7 +754,8 @@ export const ClipStudioModal: React.FC<ClipStudioModalProps> = ({
                     <span
                       className="wireframe-caption-text"
                       style={{
-                        fontFamily: captionFont,
+                        fontFamily: getFontFamilyWithFallback(captionFont),
+                        fontWeight: getFontWeightForFamily(captionFont) as any,
                         fontSize: fontSize === 'small' ? '0.72rem' : fontSize === 'big' ? '0.96rem' : '0.82rem',
                       }}
                     >

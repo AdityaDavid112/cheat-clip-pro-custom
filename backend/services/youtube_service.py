@@ -33,8 +33,14 @@ from backend.utils.text import (
     extract_video_id,
     detect_transcript_language,
     validate_transcript_language,
+    is_twitch_url,
+    extract_twitch_info,
+    get_twitch_canonical_url,
+    canonical_video_url,
 )
 
+
+from backend.services.caption_parser import parse_json3
 
 def normalize_transcript(fetched_data) -> List[dict]:
     """Normalizes FetchedTranscript objects (using JSONFormatter or to_raw_data()),
@@ -68,10 +74,15 @@ def normalize_transcript(fetched_data) -> List[dict]:
 
     results = []
     for item in items:
+        extra = {}
         if isinstance(item, dict):
             text = html.unescape(str(item.get("text", ""))).strip()
             start = float(item.get("start", 0.0))
             dur = float(item.get("duration", 0.0))
+            # json3 captions carry word timings and reaction tags; keep them.
+            for key in ("words", "reactions"):
+                if item.get(key):
+                    extra[key] = item[key]
         else:
             text = html.unescape(getattr(item, "text", "")).strip()
             start = float(getattr(item, "start", 0.0))
@@ -81,7 +92,8 @@ def normalize_transcript(fetched_data) -> List[dict]:
             results.append({
                 "text": text,
                 "start": round(start, 2),
-                "duration": max(0.1, round(dur, 2))
+                "duration": max(0.1, round(dur, 2)),
+                **extra,
             })
 
     return results
@@ -91,52 +103,53 @@ def prioritize_transcripts(transcripts: list, expected_lang: Optional[str] = Non
     """
     Filters and sorts transcript tracks ensuring:
     1. STRICT 2-LANGUAGE RESTRICTION: Only Indonesian ('id', 'in') and English ('en') tracks are allowed.
-       Foreign language tracks (Spanish, Japanese, French, Arabic, etc.) are completely filtered out.
-    2. AUDIO-MATCHED ACCURACY: Prioritizes the authentic spoken language of the video:
-       - If YouTube auto-generated captions (is_generated=True) exist, its language code identifies
-         the authentic native spoken language.
-       - If native language is Indonesian ('id'), only Indonesian tracks are prioritized/selected (manual first, then generated).
-         English tracks are NOT selected for an Indonesian video (avoids English translated subtitles!).
-       - If native language is English ('en'), only English tracks are prioritized/selected (manual first, then generated).
-         Indonesian tracks are NOT selected for an English video.
-       - If no generated track exists, respects expected_lang (from audio metadata) or prioritizes manual tracks.
+    2. Respects user-selected expected_lang ('id' or 'en') as top priority:
+       - If expected_lang is 'id', selects Indonesian tracks (manual first, then auto-generated).
+         If not available directly, attempts to translate translatable tracks to 'id'.
+       - If expected_lang is 'en', selects English tracks (manual first, then auto-generated).
+         If not available directly, attempts to translate translatable tracks to 'en'.
+    3. If no expected_lang specified, infers from YouTube generated captions or falls back to manual tracks.
     """
     def _clean_code(t):
         raw = (getattr(t, 'language_code', '') or '').lower().strip()
         base = raw.split('-')[0]
         return 'id' if base == 'in' else base
 
-    # 1. Strictly filter out any tracks not in ID or EN
+    cleaned_expected = 'id' if expected_lang in ('id', 'in') else ('en' if expected_lang == 'en' else None)
+    target_lang = cleaned_expected
+
+    # If expected_lang is not specified, infer from YouTube generated captions
+    if not target_lang:
+        for t in transcripts:
+            if getattr(t, 'is_generated', False):
+                base = _clean_code(t)
+                if base in ('id', 'en'):
+                    target_lang = base
+                    break
+                elif base:
+                    logger.warning(f"Video native audio is '{base}' (not Indonesian or English). Rejecting foreign transcript tracks.")
+                    return []
+
+    # 1. Direct matching tracks in target_lang (manual first, then auto-generated)
+    if target_lang in ('id', 'en'):
+        matching_tracks = [t for t in transcripts if _clean_code(t) == target_lang]
+        if matching_tracks:
+            return sorted(matching_tracks, key=lambda t: 1 if getattr(t, 'is_generated', False) else 0)
+
+        # 2. If direct track not found, try translating available translatable tracks to target_lang
+        for t in transcripts:
+            if getattr(t, 'is_translatable', False) and callable(getattr(t, 'translate', None)):
+                try:
+                    translated = t.translate(target_lang)
+                    if translated:
+                        logger.info(f"Using translated transcript track to {target_lang} from {getattr(t, 'language_code', 'unknown')}")
+                        return [translated]
+                except Exception as tr_err:
+                    logger.warning(f"Failed to translate transcript {getattr(t, 'language_code', '')} to {target_lang}: {tr_err}")
+
+    # Fallback when target_lang is unknown: filter allowed id/en tracks, manual first
     allowed = [t for t in transcripts if _clean_code(t) in ('id', 'en')]
-    if not allowed:
-        return []
-
-    # 2. Check authentic native ASR language from YouTube
-    native_asr_lang = None
-    for t in transcripts:
-        if getattr(t, 'is_generated', False):
-            base = _clean_code(t)
-            if base in ('id', 'en'):
-                native_asr_lang = base
-                break
-            elif base:
-                # Video speech is in an unsupported foreign language (e.g. 'es', 'ja')
-                logger.warning(f"Video native audio is '{base}' (not Indonesian or English). Rejecting foreign transcript tracks.")
-                return []
-
-    target_lang = native_asr_lang or (expected_lang if expected_lang in ('id', 'en') else None)
-
-    if target_lang == 'id':
-        # Strictly keep Indonesian tracks to match spoken audio
-        id_tracks = [t for t in allowed if _clean_code(t) == 'id']
-        return sorted(id_tracks, key=lambda t: 1 if getattr(t, 'is_generated', False) else 0)
-    elif target_lang == 'en':
-        # Strictly keep English tracks to match spoken audio
-        en_tracks = [t for t in allowed if _clean_code(t) == 'en']
-        return sorted(en_tracks, key=lambda t: 1 if getattr(t, 'is_generated', False) else 0)
-    else:
-        # Fallback when native language is completely unknown: manual tracks first
-        return sorted(allowed, key=lambda t: 1 if getattr(t, 'is_generated', False) else 0)
+    return sorted(allowed, key=lambda t: 1 if getattr(t, 'is_generated', False) else 0)
 
 
 def fetch_transcript_cli(
@@ -155,17 +168,16 @@ def fetch_transcript_cli(
     escaped_id = f"\\{video_id}" if video_id.startswith("-") else video_id
     cmd = [sys.executable, "-m", "youtube_transcript_api", escaped_id, "--format", "json"]
 
-    if not priority_langs:
-        if expected_language == 'id':
-            effective_langs = ['id']
-        elif expected_language == 'en':
-            effective_langs = ['en']
-        else:
-            effective_langs = ['id', 'en']
-    else:
+    if expected_language == 'id':
+        effective_langs = ['id', 'id-ID']
+    elif expected_language == 'en':
+        effective_langs = ['en', 'en-US', 'en-GB']
+    elif priority_langs:
         effective_langs = [l for l in priority_langs if l.split('-')[0].lower() in ('id', 'in', 'en')]
         if not effective_langs:
             effective_langs = ['id', 'en']
+    else:
+        effective_langs = ['id', 'en']
 
     cmd.extend(["--languages"] + effective_langs)
 
@@ -181,8 +193,9 @@ def fetch_transcript_cli(
     logger.info(f"Executing CLI transcript extraction for {video_id} (languages: {effective_langs})...")
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        if proc.returncode == 0 and proc.stdout.strip():
-            raw = json.loads(proc.stdout)
+        out_str = (proc.stdout or "").strip()
+        if proc.returncode == 0 and out_str and (out_str.startswith("[") or out_str.startswith("{")):
+            raw = json.loads(out_str)
             items = raw[0] if isinstance(raw, list) and len(raw) > 0 and isinstance(raw[0], list) else raw
             result = normalize_transcript(items)
             if result:
@@ -195,9 +208,10 @@ def fetch_transcript_cli(
                     return []
                 logger.info(f"Transcript fetched via CLI fallback ({check['name']}): {len(result)} lines")
                 return result
-        stderr_snippet = (proc.stderr or proc.stdout or "").strip()
-        first_err_line = stderr_snippet.split("\n")[0] if stderr_snippet else f"exit code {proc.returncode}"
-        raise Exception(f"CLI returned {proc.returncode}: {first_err_line}")
+
+        err_snippet = (proc.stderr or proc.stdout or "").strip()
+        first_err_line = err_snippet.split("\n")[0] if err_snippet else f"exit code {proc.returncode}"
+        raise Exception(f"CLI returned: {first_err_line}")
     except Exception as e:
         logger.warning(f"CLI transcript extraction failed: {e}")
         raise
@@ -210,10 +224,15 @@ def get_youtube_oembed_title(video_id_or_url: str) -> Optional[str]:
     if not video_id:
         return None
     
+    oembed_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }
+
     # 1. Try direct HTTP GET to oEmbed endpoint
     try:
         resp = requests.get(
             f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json",
+            headers=oembed_headers,
             timeout=5
         )
         if resp.status_code == 200:
@@ -259,8 +278,13 @@ def fetch_video_metadata(url: str, custom_proxy: Optional[str] = None, cookies_c
     """Fetches video title, duration, and viewer retention heatmap using yt-dlp with oEmbed title fallback."""
     is_vercel = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
     proxy = custom_proxy or get_proxy_url()
-    video_id = extract_video_id(url)
-    target_url = f"https://www.youtube.com/watch?v={video_id}" if video_id else url
+    if is_twitch_url(url):
+        tw = extract_twitch_info(url)
+        target_url = get_twitch_canonical_url(tw) if tw else url
+        video_id = f"twitch_{tw['id']}" if (tw and tw.get('type') == 'vod') else (f"twitch_clip_{tw['id']}" if tw else None)
+    else:
+        video_id = extract_video_id(url)
+        target_url = f"https://www.youtube.com/watch?v={video_id}" if video_id else url
     
     attempts = [proxy, None] if (is_vercel and proxy) else [None, proxy] if proxy else [None]
     
@@ -275,8 +299,13 @@ def fetch_video_metadata(url: str, custom_proxy: Optional[str] = None, cookies_c
                 'nocheckcertificate': True,
                 'proxy': attempt_proxy,
                 'socket_timeout': 10,
-                'extractor_args': {'youtube': {'player_client': ['android', 'ios', 'web_embedded', 'mweb', 'web']}}
+                'retries': 1,
+                'extractor_retries': 1,
+                'extractor_args': {'youtube': {'player_client': ['android', 'ios', 'web']}}
             }
+            if not attempt_proxy:
+                # Force IPv4 on direct connections to avoid 10-25s IPv6 hangs in Docker/VPS environments
+                ydl_opts['source_address'] = '0.0.0.0'
             if eff_cookies:
                 ydl_opts['cookiefile'] = str(eff_cookies)
 
@@ -286,13 +315,13 @@ def fetch_video_metadata(url: str, custom_proxy: Optional[str] = None, cookies_c
                     if not info:
                         raise Exception("yt-dlp returned empty info dict")
                     title = info.get('title')
-                    if not title or title.lower() == 'unknown youtube video':
-                        if video_id:
+                    if not title or title.lower() in ('unknown youtube video', 'unknown twitch video'):
+                        if not is_twitch_url(url) and video_id:
                             title = get_youtube_oembed_title(video_id) or title
                     audio_lang_raw = (info.get('audio_language') or info.get('language') or '').lower().split('-')[0]
                     audio_lang = 'id' if audio_lang_raw == 'in' else (audio_lang_raw if audio_lang_raw in ('id', 'en') else '')
                     return {
-                        "title": title or 'Unknown YouTube Video',
+                        "title": title or ('Unknown Twitch Video' if is_twitch_url(url) else 'Unknown YouTube Video'),
                         "channel": info.get('channel') or info.get('uploader') or info.get('creator') or '',
                         "duration": float(info.get('duration') or 0.0),
                         "heatmap": info.get('heatmap') or [],
@@ -359,11 +388,14 @@ def fetch_transcript_supadata(
     for key in rotated_keys:
         masked_key = f"{key[:7]}...{key[-4:]}" if len(key) >= 11 else "***"
         try:
-            logger.info(f"Attempting Supadata transcript fetch with key {masked_key}")
+            logger.info(f"Attempting Supadata transcript fetch with key {masked_key} (lang={expected_language})")
+            supa_params = {"videoId": video_id}
+            if expected_language in ("id", "en"):
+                supa_params["lang"] = expected_language
             response = requests.get(
                 "https://api.supadata.ai/v1/youtube/transcript",
                 headers={"x-api-key": key},
-                params={"videoId": video_id},
+                params=supa_params,
                 timeout=12
             )
             if response.status_code == 200:
@@ -540,6 +572,7 @@ def fetch_transcript_ytdlp(
     """Attempts to extract captions using yt-dlp's player response directly (free, no quota used).
     Strictly limited to authentic Indonesian and English captions matching video dialogue."""
     with ephemeral_cookies_file(cookies_content) as temp_cookies:
+        eff_cookies = temp_cookies or get_effective_cookies_path()
         ydl_opts = {
             'skip_download': True,
             'quiet': True,
@@ -547,70 +580,144 @@ def fetch_transcript_ytdlp(
             'nocheckcertificate': True,
             'proxy': proxy,
             'socket_timeout': 10,
-            'extractor_args': {'youtube': {'player_client': ['android', 'ios', 'web_embedded', 'mweb', 'web']}}
+            'retries': 1,
+            'extractor_retries': 1,
+            'extractor_args': {
+                'youtube': {
+                    'player_client': ['web', 'mweb', 'android', 'ios'] if eff_cookies else ['android', 'ios', 'web_embedded', 'mweb', 'web']
+                }
+            }
         }
-        eff_cookies = temp_cookies or get_effective_cookies_path()
+        if not proxy:
+            ydl_opts['source_address'] = '0.0.0.0'
         if eff_cookies:
             ydl_opts['cookiefile'] = str(eff_cookies)
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
-            if not info:
-                return []
-            
-            subtitles = info.get('subtitles') or {}
-            auto_subtitles = info.get('automatic_captions') or {}
-            
-            # Identify the video's native audio language
-            raw_audio_lang = (info.get('audio_language') or info.get('language') or '').lower().split('-')[0]
-            audio_lang = 'id' if raw_audio_lang == 'in' else (raw_audio_lang if raw_audio_lang in ('id', 'en') else None)
-            target = expected_language if expected_language in ('id', 'en') else audio_lang
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+                if not info:
+                    return []
+                
+                subtitles = info.get('subtitles') or {}
+                auto_subtitles = info.get('automatic_captions') or {}
+                
+                # Identify the video's native audio language
+                raw_audio_lang = (info.get('audio_language') or info.get('language') or '').lower().split('-')[0]
+                audio_lang = 'id' if raw_audio_lang == 'in' else (raw_audio_lang if raw_audio_lang in ('id', 'en') else None)
+                target = expected_language if expected_language in ('id', 'en') else audio_lang
 
-            # Only allow ID or EN captions
-            if target == 'id':
-                langs_to_try = ['id', 'id-ID']
-            elif target == 'en':
-                langs_to_try = ['en', 'en-US', 'en-GB']
-            else:
-                langs_to_try = ['id', 'id-ID', 'en', 'en-US', 'en-GB']
+                # Only allow ID or EN captions
+                if target == 'id':
+                    langs_to_try = ['id', 'id-ID']
+                elif target == 'en':
+                    langs_to_try = ['en', 'en-US', 'en-GB']
+                else:
+                    langs_to_try = ['id', 'id-ID', 'en', 'en-US', 'en-GB']
 
-            # Manual subtitles first, then auto captions in matching language
-            for lang_dict, is_auto in [(subtitles, False), (auto_subtitles, True)]:
-                ordered_langs = [l for l in langs_to_try if l in lang_dict]
-                for lang in ordered_langs:
-                    base_l = lang.split('-')[0].lower()
-                    if base_l not in ('id', 'in', 'en'):
-                        continue
-                    formats = lang_dict.get(lang) or []
-                    json3_entry = next((f['url'] for f in formats if f.get('ext') == 'json3'), None)
-                    if json3_entry:
-                        proxies_dict = {'http': proxy, 'https': proxy} if proxy else None
-                        attempts = [proxies_dict, None] if proxy else [None]
-                        for p in attempts:
-                            try:
-                                r = requests.get(json3_entry, proxies=p, timeout=8)
-                                if r.status_code == 200:
-                                    events = r.json().get('events', [])
-                                    result = []
-                                    for ev in events:
-                                        segs = ev.get('segs', [])
-                                        text = ''.join(s.get('utf8', '') for s in segs).strip()
-                                        if text:
-                                            start = ev.get('tStartMs', 0) / 1000.0
-                                            dur = ev.get('dDurationMs', 0) / 1000.0
-                                            result.append({'text': text, 'start': start, 'duration': dur})
-                                    if result:
-                                        check = validate_transcript_language(result, expected_video_lang=expected_language)
-                                        if not check['is_supported'] or check['mismatch_detected']:
-                                            logger.warning(f"yt-dlp caption track ({lang}) failed language validation: {check['error_message']}. Discarding.")
+                # Manual subtitles first, then auto captions in matching language
+                for lang_dict, is_auto in [(subtitles, False), (auto_subtitles, True)]:
+                    ordered_langs = [l for l in langs_to_try if l in lang_dict]
+                    for lang in ordered_langs:
+                        base_l = lang.split('-')[0].lower()
+                        if base_l not in ('id', 'in', 'en'):
+                            continue
+                        formats = lang_dict.get(lang) or []
+                        json3_entry = next((f['url'] for f in formats if f.get('ext') == 'json3'), None)
+                        if json3_entry:
+                            proxies_dict = {'http': proxy, 'https': proxy} if proxy else None
+                            # yt-dlp's own connection first: it sends the player session headers
+                            # and cookies. A bare requests.get of the timedtext URL is often
+                            # answered with 429 even when the video plays fine.
+                            attempts = ['ydl'] + ([proxies_dict, None] if proxy else [None])
+                            for p in attempts:
+                                try:
+                                    if p == 'ydl':
+                                        payload = json.loads(ydl.urlopen(json3_entry).read().decode('utf-8', errors='replace'))
+                                    else:
+                                        r = requests.get(json3_entry, proxies=p, timeout=8)
+                                        if r.status_code != 200:
                                             continue
-                                        logger.info(f"Transcript fetched via yt-dlp (lang={lang}, auto={is_auto}, proxy={'yes' if p else 'no'})")
-                                        return result
-                            except Exception:
-                                continue
-    except Exception as e:
-        logger.warning(f"yt-dlp subtitle extraction failed (proxy={'yes' if proxy else 'no'}): {e}")
+                                        payload = r.json()
+                                    if payload:
+                                        # Keeps per-word timings and [Laughter]-style reaction tags.
+                                        result = parse_json3(payload)
+                                        if result:
+                                            check = validate_transcript_language(result, expected_video_lang=expected_language)
+                                            if not check['is_supported'] or check['mismatch_detected']:
+                                                logger.warning(f"yt-dlp caption track ({lang}) failed language validation: {check['error_message']}. Discarding.")
+                                                continue
+                                            logger.info(f"Transcript fetched via yt-dlp (lang={lang}, auto={is_auto}, via={'yt-dlp session' if p == 'ydl' else ('proxy' if p else 'direct')})")
+                                            return result
+                                except Exception:
+                                    continue
+        except Exception as e:
+            logger.warning(f"yt-dlp subtitle extraction failed (proxy={'yes' if proxy else 'no'}): {e}")
+    return _fetch_json3_with_subtitle_writer(video_id, proxy, cookies_content, expected_language)
+
+
+def _fetch_json3_with_subtitle_writer(
+    video_id: str,
+    proxy: Optional[str] = None,
+    cookies_content: Optional[str] = None,
+    expected_language: Optional[str] = None,
+) -> List[dict]:
+    """Last resort: let yt-dlp's subtitle writer download the json3 track.
+
+    With the mobile player clients above, YouTube often answers the timedtext
+    URL with 429; yt-dlp's default client returns a URL it accepts. Only the
+    caption file is written (no media), into a temporary folder.
+    """
+    import tempfile
+
+    if expected_language == 'en':
+        langs = ['en-orig', 'en', 'en-US', 'en-GB']
+    elif expected_language == 'id':
+        langs = ['id-orig', 'id', 'id-ID']
+    else:
+        langs = ['id-orig', 'id', 'id-ID', 'en-orig', 'en', 'en-US', 'en-GB']
+    with tempfile.TemporaryDirectory(prefix="ccp_subs_") as tmp, ephemeral_cookies_file(cookies_content) as temp_cookies:
+        eff_cookies = temp_cookies or get_effective_cookies_path()
+        opts = {
+            'skip_download': True,
+            'writesubtitles': True,
+            'writeautomaticsub': True,
+            'subtitleslangs': langs,
+            'subtitlesformat': 'json3',
+            'outtmpl': os.path.join(tmp, '%(id)s.%(ext)s'),
+            'quiet': True,
+            'no_warnings': True,
+            'proxy': proxy,
+            'socket_timeout': 10,
+            'retries': 1,
+            'extractor_retries': 1,
+        }
+        if not proxy:
+            opts['source_address'] = '0.0.0.0'
+        if eff_cookies:
+            opts['cookiefile'] = str(eff_cookies)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
+        except Exception as e:
+            logger.warning(f"yt-dlp subtitle writer failed for {video_id}: {e}")
+            return []
+        for lang in langs:
+            path = os.path.join(tmp, f"{video_id}.{lang}.json3")
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, encoding='utf-8') as fh:
+                    result = parse_json3(json.load(fh))
+            except Exception:
+                continue
+            if not result:
+                continue
+            check = validate_transcript_language(result, expected_video_lang=expected_language)
+            if not check['is_supported'] or check['mismatch_detected']:
+                continue
+            logger.info(f"Transcript fetched via yt-dlp subtitle writer (lang={lang})")
+            return result
     return []
 
 
@@ -631,6 +738,37 @@ def download_youtube_audio_file(
         if cand.is_file() and cand.stat().st_size > 10000:
             logger.info(f"Using cached YouTube audio file: {cand}")
             return cand
+
+    if is_twitch_url(video_id):
+        tw = extract_twitch_info(video_id)
+        target_url = get_twitch_canonical_url(tw) if tw else video_id
+        safe_vid = f"twitch_{tw['id']}" if (tw and tw.get('type') == 'vod') else (f"twitch_clip_{tw['id']}" if tw else video_id)
+        for cand in target_dir.glob(f"twitch_audio_{safe_vid}.*"):
+            if cand.is_file() and cand.stat().st_size > 10000:
+                logger.info(f"Using cached Twitch audio file: {cand}")
+                return cand
+        if on_progress:
+            on_progress("Downloading Twitch Audio", "Downloading Twitch audio stream for Whisper speech transcription...", 35)
+        ydl_opts = {
+            'format': 'Audio_Only/bestaudio[ext=m4a]/bestaudio/best[height<=360]/best',
+            'outtmpl': str(target_dir / f"twitch_audio_{safe_vid}.%(ext)s"),
+            'quiet': True,
+            'no_warnings': True,
+            'nocheckcertificate': True,
+            'proxy': proxy or get_proxy_url(),
+            'socket_timeout': 15,
+            'retries': 3,
+        }
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([target_url])
+            for cand in target_dir.glob(f"twitch_audio_{safe_vid}.*"):
+                if cand.is_file() and cand.stat().st_size > 5000:
+                    logger.info(f"Twitch audio downloaded successfully: {cand} ({cand.stat().st_size} bytes)")
+                    return cand
+        except Exception as e:
+            logger.warning(f"Twitch audio download failed: {e}")
+            return None
 
     if on_progress:
         on_progress("Downloading Audio Track", "Downloading audio stream for Whisper speech transcription...", 35)
@@ -659,6 +797,8 @@ def download_youtube_audio_file(
                 'retries': 3,
                 'extractor_args': {'youtube': {'player_client': clients}}
             }
+            if not (proxy or get_proxy_url()):
+                ydl_opts['source_address'] = '0.0.0.0'
             if eff_cookies:
                 ydl_opts['cookiefile'] = str(eff_cookies)
 
@@ -682,7 +822,8 @@ def fetch_transcript(
     custom_proxy: Optional[str] = None,
     on_progress: Optional[Callable[[str, str, int], None]] = None,
     cookies_content: Optional[str] = None,
-    expected_language: Optional[str] = None
+    expected_language: Optional[str] = None,
+    total_timeout: float = 45.0,
 ) -> List[dict]:
     """Retrieves subtitles using a comprehensive multi-tier fallback pipeline:
       Tier 1: Supadata API (if keys configured) — cloud residential rotation
@@ -707,6 +848,10 @@ def fetch_transcript(
     proxy_url = custom_proxy or get_proxy_url()
     proxy_cfg = get_youtube_transcript_proxy_config(custom_proxy)
     attempt_history: List[str] = []
+    deadline = time.monotonic() + total_timeout
+
+    def _remaining_budget() -> float:
+        return deadline - time.monotonic()
 
     # ── Tier 1: Supadata API (if keys configured) ─────────────────────────────
     if keys:
@@ -762,39 +907,45 @@ def fetch_transcript(
             attempt_history.append(f"Tier 2 (Proxy Python API setup): {type(init_err).__name__} ({init_err})")
 
         # ── Tier 3: YouTubeTranscriptApi CLI Subprocess with Proxy ───────────────
-        notify("Tier 3/7: Proxy CLI Subprocess", "Trying Method 3/7: Isolated CLI subprocess via proxy...", 60)
-        try:
-            cli_data = fetch_transcript_cli(
-                video_id,
-                priority_langs=priority_langs,
-                proxy_url=proxy_url,
-                custom_proxy=custom_proxy,
-                timeout=20,
-                expected_language=expected_language
-            )
-            if cli_data:
-                logger.info(f"[Tier 3] Transcript fetched via proxy CLI subprocess: {len(cli_data)} lines")
-                return cli_data
-        except Exception as cli_err:
-            attempt_history.append(f"Tier 3 (Proxy CLI Subprocess): {type(cli_err).__name__} ({str(cli_err)[:150]})")
+        if _remaining_budget() <= 5.0:
+            attempt_history.append("Tier 3-4 (Proxy CLI/yt-dlp): Skipped (time budget exceeded)")
+        else:
+            notify("Tier 3/7: Proxy CLI Subprocess", "Trying Method 3/7: Isolated CLI subprocess via proxy...", 60)
+            try:
+                cli_data = fetch_transcript_cli(
+                    video_id,
+                    priority_langs=priority_langs,
+                    proxy_url=proxy_url,
+                    custom_proxy=custom_proxy,
+                    timeout=min(20, max(5, int(_remaining_budget()))),
+                    expected_language=expected_language
+                )
+                if cli_data:
+                    logger.info(f"[Tier 3] Transcript fetched via proxy CLI subprocess: {len(cli_data)} lines")
+                    return cli_data
+            except Exception as cli_err:
+                attempt_history.append(f"Tier 3 (Proxy CLI Subprocess): {type(cli_err).__name__} ({str(cli_err)[:150]})")
 
         # ── Tier 4: yt-dlp Native Extraction with Proxy ──────────────────────────
-        notify("Tier 4/7: Proxy yt-dlp Native", "Trying Method 4/7: yt-dlp native caption extraction via proxy...", 70)
-        try:
-            ytdlp_proxy_data = fetch_transcript_ytdlp(
-                video_id,
-                proxy=proxy_url,
-                cookies_content=cookies_content,
-                expected_language=expected_language
-            )
-            if ytdlp_proxy_data:
-                res = normalize_transcript(ytdlp_proxy_data)
-                if res:
-                    logger.info(f"[Tier 4] Transcript fetched via proxy yt-dlp: {len(res)} lines")
-                    return res
-            attempt_history.append("Tier 4 (Proxy yt-dlp): No subtitle streams found or extraction empty")
-        except Exception as ytdlp_err:
-            attempt_history.append(f"Tier 4 (Proxy yt-dlp): {type(ytdlp_err).__name__} ({str(ytdlp_err)[:150]})")
+        if _remaining_budget() <= 5.0:
+            attempt_history.append("Tier 4 (Proxy yt-dlp): Skipped (time budget exceeded)")
+        else:
+            notify("Tier 4/7: Proxy yt-dlp Native", "Trying Method 4/7: yt-dlp native caption extraction via proxy...", 70)
+            try:
+                ytdlp_proxy_data = fetch_transcript_ytdlp(
+                    video_id,
+                    proxy=proxy_url,
+                    cookies_content=cookies_content,
+                    expected_language=expected_language
+                )
+                if ytdlp_proxy_data:
+                    res = normalize_transcript(ytdlp_proxy_data)
+                    if res:
+                        logger.info(f"[Tier 4] Transcript fetched via proxy yt-dlp: {len(res)} lines")
+                        return res
+                attempt_history.append("Tier 4 (Proxy yt-dlp): No subtitle streams found or extraction empty")
+            except Exception as ytdlp_err:
+                attempt_history.append(f"Tier 4 (Proxy yt-dlp): {type(ytdlp_err).__name__} ({str(ytdlp_err)[:150]})")
 
     else:
         attempt_history.append("Tier 2-4 (Proxy Fallbacks): No proxy configured in .env (WEBSHARE_PROXY, WEBSHARE_USERNAME, or PROXY_URL)")
@@ -836,42 +987,48 @@ def fetch_transcript(
         attempt_history.append(f"Tier 5 (Direct Python API setup): {type(api_err).__name__} ({str(api_err)[:150]})")
 
     # ── Tier 6: Direct YouTubeTranscriptApi CLI Subprocess ────────────────────
-    notify("Tier 6/7: Direct CLI Subprocess", "Trying Method 6/7: Direct isolated CLI subprocess...", 88)
-    try:
-        direct_cli_data = fetch_transcript_cli(
-            video_id,
-            priority_langs=priority_langs,
-            proxy_url=None,
-            timeout=15,
-            expected_language=expected_language
-        )
-        if direct_cli_data:
-            logger.info(f"[Tier 6] Transcript fetched via direct CLI subprocess: {len(direct_cli_data)} lines")
-            return direct_cli_data
-    except Exception as cli_err:
-        attempt_history.append(f"Tier 6 (Direct CLI Subprocess): {type(cli_err).__name__} ({str(cli_err)[:150]})")
+    if _remaining_budget() <= 3.0:
+        attempt_history.append("Tier 6 (Direct CLI Subprocess): Skipped (time budget exceeded)")
+    else:
+        notify("Tier 6/7: Direct CLI Subprocess", "Trying Method 6/7: Direct isolated CLI subprocess...", 88)
+        try:
+            direct_cli_data = fetch_transcript_cli(
+                video_id,
+                priority_langs=priority_langs,
+                proxy_url=None,
+                timeout=min(15, max(5, int(_remaining_budget()))),
+                expected_language=expected_language
+            )
+            if direct_cli_data:
+                logger.info(f"[Tier 6] Transcript fetched via direct CLI subprocess: {len(direct_cli_data)} lines")
+                return direct_cli_data
+        except Exception as cli_err:
+            attempt_history.append(f"Tier 6 (Direct CLI Subprocess): {type(cli_err).__name__} ({str(cli_err)[:150]})")
 
     # ── Tier 7: Direct yt-dlp Native Extraction ──────────────────────────────
-    notify("Tier 7/7: Direct yt-dlp Native", "Trying Method 7/7: Direct yt-dlp native caption extraction...", 94)
-    try:
-        direct_ytdlp_data = fetch_transcript_ytdlp(
-            video_id,
-            proxy=None,
-            cookies_content=cookies_content,
-            expected_language=expected_language
-        )
-        if direct_ytdlp_data:
-            res = normalize_transcript(direct_ytdlp_data)
-            if res:
-                check = validate_transcript_language(res, expected_video_lang=expected_language)
-                if check['is_supported'] and not check['mismatch_detected']:
-                    logger.info(f"[Tier 7] Transcript fetched via direct yt-dlp ({check['name']}): {len(res)} lines")
+    if _remaining_budget() <= 3.0:
+        attempt_history.append("Tier 7 (Direct yt-dlp): Skipped (time budget exceeded)")
+    else:
+        notify("Tier 7/7: Direct yt-dlp Native", "Trying Method 7/7: Direct yt-dlp native caption extraction...", 94)
+        try:
+            direct_ytdlp_data = fetch_transcript_ytdlp(
+                video_id,
+                proxy=None,
+                cookies_content=cookies_content,
+                expected_language=expected_language
+            )
+            if direct_ytdlp_data:
+                res = normalize_transcript(direct_ytdlp_data)
+                if res:
+                    check = validate_transcript_language(res, expected_video_lang=expected_language)
+                    if check['is_supported'] and not check['mismatch_detected']:
+                        logger.info(f"[Tier 7] Transcript fetched via direct yt-dlp ({check['name']}): {len(res)} lines")
+                        return res
+                    logger.info(f"[Tier 7] Transcript fetched via direct yt-dlp: {len(res)} lines")
                     return res
-                logger.info(f"[Tier 7] Transcript fetched via direct yt-dlp: {len(res)} lines")
-                return res
-        attempt_history.append("Tier 7 (Direct yt-dlp): No subtitle streams found")
-    except Exception as ytdlp_err:
-        attempt_history.append(f"Tier 7 (Direct yt-dlp): {type(ytdlp_err).__name__} ({str(ytdlp_err)[:150]})")
+            attempt_history.append("Tier 7 (Direct yt-dlp): No subtitle streams found")
+        except Exception as ytdlp_err:
+            attempt_history.append(f"Tier 7 (Direct yt-dlp): {type(ytdlp_err).__name__} ({str(ytdlp_err)[:150]})")
 
     # ── All Tiers Exhausted: Construct Comprehensive Diagnostic Error ─────────
     combined_history = " ".join(attempt_history)

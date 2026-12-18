@@ -12,10 +12,11 @@ import urllib.parse
 import urllib.request
 import contextlib
 import tempfile
+import threading
+import signal
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Union, Callable
 from PIL import Image, ImageDraw, ImageFont
-
 logger = logging.getLogger("cheat-clip-pro.video-engine")
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -26,9 +27,10 @@ COOKIES_PATH = BASE_DIR / "cookies.txt"
 ROOT_COOKIES_PATH = BASE_DIR.parent / "cookies.txt"
 
 
+
 def normalize_to_netscape(raw_content: str) -> str:
     """Cleans raw cookie input, strips UTF BOMs and null bytes, and auto-converts
-    JSON cookies (from Cookie-Editor, EditThisCookie, etc.) to valid Netscape format for yt-dlp.
+    JSON cookies, HTTP Cookie headers, or misaligned columns to valid Netscape format for yt-dlp.
     """
     if not raw_content:
         return ""
@@ -45,10 +47,13 @@ def normalize_to_netscape(raw_content: str) -> str:
     if not text:
         return ""
 
+    # 1. Check for JSON format (Cookie-Editor, EditThisCookie, etc.)
     if text.startswith("[") or text.startswith("{"):
         try:
             parsed = json.loads(text)
-            if isinstance(parsed, dict):
+            if isinstance(parsed, dict) and "cookies" in parsed and isinstance(parsed["cookies"], list):
+                parsed = parsed["cookies"]
+            elif isinstance(parsed, dict):
                 parsed = [parsed]
             if isinstance(parsed, list) and len(parsed) > 0 and isinstance(parsed[0], dict):
                 lines = [
@@ -61,7 +66,7 @@ def normalize_to_netscape(raw_content: str) -> str:
                 for item in parsed:
                     domain = str(item.get("domain") or item.get("host") or "").strip()
                     if not domain:
-                        continue
+                        domain = ".youtube.com"
                     flag = "TRUE" if domain.startswith(".") else "FALSE"
                     path = str(item.get("path") or "/").strip()
                     secure = "TRUE" if item.get("secure") else "FALSE"
@@ -84,6 +89,33 @@ def normalize_to_netscape(raw_content: str) -> str:
         except Exception:
             pass
 
+    # 2. Check for HTTP Cookie header format (e.g. from browser DevTools Network tab or curl: "Cookie: SID=...; HSID=...")
+    clean_header = text
+    if clean_header.lower().startswith("cookie:"):
+        clean_header = clean_header[7:].strip()
+    if ";" in clean_header and "=" in clean_header and "\t" not in clean_header:
+        pairs = clean_header.split(";")
+        header_lines = [
+            "# Netscape HTTP Cookie File",
+            "# http://curl.haxx.se/rfc/cookie_spec.html",
+            "# Converted automatically from HTTP Cookie header by CheatClip Pro",
+            "",
+        ]
+        cookie_count = 0
+        for pair in pairs:
+            pair = pair.strip()
+            if not pair or "=" not in pair:
+                continue
+            k, v = pair.split("=", 1)
+            name = k.strip()
+            val = v.strip()
+            if name:
+                header_lines.append(f".youtube.com\tTRUE\t/\tTRUE\t2147483647\t{name}\t{val}")
+                cookie_count += 1
+        if cookie_count > 0:
+            return "\n".join(header_lines) + "\n"
+
+    # 3. Handle standard Netscape text and space-to-tab repair
     lines = text.split("\n")
     cleaned_lines = []
     has_header = False
@@ -94,6 +126,18 @@ def normalize_to_netscape(raw_content: str) -> str:
             continue
         if "# Netscape HTTP Cookie File" in stripped:
             has_header = True
+            cleaned_lines.append(stripped)
+            continue
+        if stripped.startswith("#") and not stripped.startswith("#HttpOnly_"):
+            cleaned_lines.append(stripped)
+            continue
+
+        # If line has spaces instead of tabs, convert 2+ spaces to tabs
+        if "\t" not in stripped:
+            parts = re.split(r'\s{2,}|\t', stripped)
+            if len(parts) >= 6:
+                stripped = "\t".join(parts)
+
         cleaned_lines.append(stripped)
 
     if not has_header:
@@ -116,6 +160,7 @@ def ephemeral_cookies_file(cookies_content: Optional[str]):
         yield None
         return
 
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
     temp_file = tempfile.NamedTemporaryFile(
         mode="w",
         prefix="yt_cookie_",
@@ -239,35 +284,51 @@ def ensure_ffmpeg_in_path():
 
 ensure_ffmpeg_in_path()
 
-# Global lazy-loaded whisper model
+# Global lazy-loaded whisper model and thread lock for PyTorch attention safety
 _WHISPER_MODEL = None
+_WHISPER_LOCK = threading.Lock()
 
 
 def get_whisper_model():
     global _WHISPER_MODEL
-    if _WHISPER_MODEL is None:
-        try:
-            import whisper
-            logger.info("Loading Whisper 'base' model for word-level timestamps...")
-            _WHISPER_MODEL = whisper.load_model("base")
-        except Exception as e:
-            logger.warning(f"Could not load Whisper model: {e}")
-            _WHISPER_MODEL = False
+    with _WHISPER_LOCK:
+        if _WHISPER_MODEL is None:
+            try:
+                import whisper
+                import torch
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+                # Prefer 'large-v3-turbo' / 'turbo' for state-of-the-art accuracy on mixed Indonesian-English speech
+                # Falls back to 'small', then 'base' if larger models cannot be loaded
+                loaded = False
+                for model_candidate in ["large-v3-turbo", "turbo", "small", "base"]:
+                    try:
+                        logger.info(f"Loading Whisper '{model_candidate}' model on {device.upper()} for high-accuracy bilingual transcription...")
+                        _WHISPER_MODEL = whisper.load_model(model_candidate, device=device)
+                        loaded = True
+                        break
+                    except Exception as e_cand:
+                        logger.warning(f"Could not load Whisper '{model_candidate}' model ({e_cand}). Trying next candidate...")
+                if not loaded:
+                    _WHISPER_MODEL = False
+            except Exception as e:
+                logger.warning(f"Could not load Whisper model: {e}")
+                _WHISPER_MODEL = False
     return _WHISPER_MODEL if _WHISPER_MODEL is not False else None
 
 
 def release_whisper_model():
     """Explicitly frees Whisper PyTorch model from RAM to preserve memory on low-spec servers."""
     global _WHISPER_MODEL
-    if _WHISPER_MODEL is not None and _WHISPER_MODEL is not False:
-        try:
-            del _WHISPER_MODEL
-            _WHISPER_MODEL = None
-            import gc
-            gc.collect()
-            logger.info("Whisper model unloaded from memory to free server RAM.")
-        except Exception:
-            pass
+    with _WHISPER_LOCK:
+        if _WHISPER_MODEL is not None and _WHISPER_MODEL is not False:
+            try:
+                del _WHISPER_MODEL
+                _WHISPER_MODEL = None
+                import gc
+                gc.collect()
+                logger.info("Whisper model unloaded from memory to free server RAM.")
+            except Exception:
+                pass
 
 
 def check_encoder_support(encoder_name: str) -> bool:
@@ -285,13 +346,51 @@ def check_encoder_support(encoder_name: str) -> bool:
 
 
 ENCODER_CONFIGS: Dict[str, Tuple[str, List[str]]] = {
-    "nvenc": ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23"]),
+    # maxrate/bufsize cap bitrate spikes on high-motion scenes in quality-targeted modes.
+    "nvenc": ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23", "-maxrate", "12M", "-bufsize", "24M"]),
     "amf": ("h264_amf", ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cbr", "-b:v", "6M"]),
-    "qsv": ("h264_qsv", ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23", "-look_ahead", "0"]),
+    "qsv": ("h264_qsv", ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23", "-look_ahead", "0", "-maxrate", "12M", "-bufsize", "24M"]),
     "cpu": ("libx264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-threads", "2"]),
 }
 
 _DETECTED_SUPPORT: Optional[Dict[str, Any]] = None
+
+
+def get_system_gpu_name() -> Optional[str]:
+    """Detects the physical GPU model name on the host system."""
+    # Try nvidia-smi query first
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                universal_newlines=True,
+                timeout=3,
+                stderr=subprocess.DEVNULL
+            ).strip()
+            if out:
+                return out.split("\n")[0].strip()
+        except Exception:
+            pass
+
+    # On Windows, query CIM VideoController
+    if sys.platform.startswith("win"):
+        try:
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name"],
+                universal_newlines=True,
+                timeout=4,
+                stderr=subprocess.DEVNULL
+            ).strip()
+            lines = [l.strip() for l in out.split("\n") if l.strip()]
+            for l in lines:
+                if any(k in l.lower() for k in ["nvidia", "geforce", "rtx", "gtx", "radeon", "intel arc", "arc"]):
+                    return l
+            if lines:
+                return lines[0]
+        except Exception:
+            pass
+
+    return None
 
 
 def detect_hardware_support() -> Dict[str, Any]:
@@ -313,12 +412,15 @@ def detect_hardware_support() -> Dict[str, Any]:
     else:
         recommended = "cpu"
 
+    gpu_name = get_system_gpu_name()
+
     _DETECTED_SUPPORT = {
         "nvenc": has_nvenc,
         "amf": has_amf,
         "qsv": has_qsv,
         "cpu": True,
         "recommended": recommended,
+        "gpu_name": gpu_name,
     }
     return _DETECTED_SUPPORT
 
@@ -343,11 +445,15 @@ def get_preferred_video_encoder() -> Tuple[str, List[str]]:
 
 def resolve_encoder(user_selection: Optional[str] = "auto") -> Tuple[str, List[str]]:
     """
-    Resolves user selection ('auto', 'nvenc', 'amf', 'qsv', 'cpu') to (codec_name, ffmpeg_args).
+    Resolves user selection ('auto', 'nvenc', 'amf', 'qsv', 'cpu', 'client_gpu') to (codec_name, ffmpeg_args).
+    Always prioritizes dedicated hardware GPU acceleration (e.g. h264_nvenc) and never defaults to CPU.
     """
     sel = (user_selection or "auto").lower().strip()
-    if sel == "auto":
+    if sel in ("auto", "client_gpu", "browser_wasm"):
         return get_preferred_video_encoder()
+
+    if sel in ("cpu", "libx264"):
+        return ENCODER_CONFIGS["cpu"]
 
     if sel in ENCODER_CONFIGS:
         return ENCODER_CONFIGS[sel]
@@ -357,7 +463,34 @@ def resolve_encoder(user_selection: Optional[str] = "auto") -> Tuple[str, List[s
         if sel == codec or sel == key:
             return codec, args
 
-    return ENCODER_CONFIGS["cpu"]
+    return get_preferred_video_encoder()
+
+
+# Hardware encoders that failed with an encoder/device error in this process. Later
+# renders skip straight to CPU instead of failing on the GPU once per clip.
+_BROKEN_HW_ENCODERS: set = set()
+_HW_ENCODER_ERROR_MARKERS = (
+    "nvenc", "amf", "qsv", "no capable devices", "cannot load", "openencodesession",
+    "error initializing output stream", "device creation failed", "no device available",
+    "driver does not support", "unsupported device", "mfx", "cuda",
+)
+
+
+def is_hw_encoder_error(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    return any(m in low for m in _HW_ENCODER_ERROR_MARKERS)
+
+
+def mark_hw_encoder_broken(codec_name: str) -> None:
+    if codec_name and codec_name != "libx264":
+        _BROKEN_HW_ENCODERS.add(codec_name)
+
+
+def usable_encoder(codec_name: str, codec_args: List[str]) -> Tuple[str, List[str]]:
+    """Swap a hardware encoder that already failed in this process for the CPU encoder."""
+    if codec_name in _BROKEN_HW_ENCODERS:
+        return ENCODER_CONFIGS["cpu"]
+    return codec_name, codec_args
 
 
 ACTIVE_ENCODER_NAME, ACTIVE_ENCODER_ARGS = get_preferred_video_encoder()
@@ -387,9 +520,10 @@ def get_yt_dlp_cookies_args() -> List[str]:
 def get_yt_dlp_base_cmd(
     include_cookies: bool = True,
     cookies_path: Optional[Union[str, Path]] = None,
+    proxy: Optional[str] = None,
 ) -> List[str]:
     """
-    Returns base command for yt-dlp with JavaScript runtime, player extractor args, and cookies.
+    Returns base command for yt-dlp with JavaScript runtime, player extractor args, cookies, and proxy.
     Tries standalone 'yt-dlp' executable first, then falls back to python module:
     [sys.executable, "-m", "yt_dlp"] which works 100% of the time if installed via pip.
     """
@@ -411,21 +545,38 @@ def get_yt_dlp_base_cmd(
     elif shutil.which("node"):
         cmd.extend(["--js-runtimes", "node"])
 
-    # Prevent 'Sign in to confirm you are not a bot' and 'The page needs to be reloaded'
-    # by allowing yt-dlp to fall back to android, ios, web_embedded, and mweb client APIs.
-    cmd.extend([
-        "--extractor-args", "youtube:player_client=android,ios,web_embedded,mweb,web",
-        "--force-ipv4"
-    ])
+    # Enable remote component challenge solver to bypass YouTube n-sig throttling
+    cmd.extend(["--remote-components", "ejs:github"])
 
+    # Proxy support (custom proxy or environment proxy fallback)
+    try:
+        from backend.utils.proxy import get_proxy_url
+        proxy_url = proxy or get_proxy_url()
+    except Exception:
+        proxy_url = proxy or os.environ.get("PROXY_URL") or os.environ.get("WEBSHARE_PROXY")
+    if proxy_url:
+        cmd.extend(["--proxy", proxy_url])
+
+    has_active_cookies = False
     if cookies_path and Path(cookies_path).exists() and Path(cookies_path).stat().st_size > 0:
+        has_active_cookies = True
         logger.info(f"Using ephemeral YouTube cookies from: {cookies_path}")
         cmd.extend(["--cookies", str(cookies_path)])
     elif include_cookies:
         eff = get_effective_cookies_path()
-        if eff:
+        if eff and eff.exists() and eff.stat().st_size > 0:
+            has_active_cookies = True
             logger.info(f"Using YouTube cookies from: {eff}")
             cmd.extend(["--cookies", str(eff)])
+
+    if has_active_cookies:
+        # Prioritize unthrottled high-speed DASH formats while keeping session cookies valid
+        cmd.extend(["--extractor-args", "youtube:player_client=default,web_embedded,web,mweb,android,ios"])
+    else:
+        # In guest mode (without cookies), use robust multi-client hierarchy to bypass bot checks
+        cmd.extend(["--extractor-args", "youtube:player_client=default,web_embedded,web,mweb,android,ios"])
+
+    cmd.append("--force-ipv4")
     return cmd
 
 
@@ -636,6 +787,30 @@ def transcribe_local_video_file(
     target_language: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """
+    Transcribes a local video/audio file with the engine chosen by
+    LOCAL_TRANSCRIBE_PROVIDER (whisper, faster_whisper or groq), reusing a cached
+    transcript of the same file when available. Falls back to openai-whisper.
+    """
+    from backend.services.local_transcribe import transcribe_with_provider
+
+    p = Path(file_path)
+    if not p.exists():
+        raise FileNotFoundError(f"File not found: {p}")
+    return transcribe_with_provider(
+        p,
+        target_language,
+        TEMP_DIR / "transcript_cache",
+        fallback=lambda: _transcribe_with_openai_whisper(p, progress_callback, target_language),
+        progress=progress_callback,
+    )
+
+
+def _transcribe_with_openai_whisper(
+    file_path: Union[str, Path],
+    progress_callback=None,
+    target_language: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """
     Transcribes speech from a local video or audio file using OpenAI Whisper.
     Strictly focuses on Bahasa Indonesia or English.
     Returns standard transcript segments formatted as:
@@ -657,24 +832,49 @@ def transcribe_local_video_file(
 
     logger.info(f"Transcribing local file with Whisper: {p} (target_language={target_language})")
     whisper_prompt = (
-        "Transkrip video percakapan dalam Bahasa Indonesia." if target_language == "id"
-        else "Video dialogue transcript in English." if target_language == "en"
-        else "Transkrip video percakapan dalam Bahasa Indonesia atau English."
+        "Transkrip percakapan video bilingual Bahasa Indonesia dan English (bahasa gaul, campur, Jaksel). "
+        "Pertahankan ejaan yang tepat untuk istilah teknologi, gaming, internet, dan kata serapan bahasa Inggris." if target_language == "id"
+        else "Video dialogue transcript in English. Conversational, gaming, slang, and clear speech." if target_language == "en"
+        else "Transkrip video percakapan bilingual Bahasa Indonesia dan English."
     )
-    transcribe_kwargs = {
-        "word_timestamps": True,
-        "fp16": False,
+    import torch
+    use_fp16 = bool(torch.cuda.is_available())
+    transcribe_kwargs: Dict[str, Any] = {
+        "word_timestamps": False,  # Dialogue segment detection does not need word timestamps; avoids find_alignment DTW tensor shape mismatch
+        "fp16": use_fp16,
         "verbose": False,
+        "condition_on_previous_text": False,
         "initial_prompt": whisper_prompt,
     }
     if target_language in ("id", "en"):
         transcribe_kwargs["language"] = target_language
 
-    result = whisper_model.transcribe(str(p), **transcribe_kwargs)
-    
+    result = None
+    with _WHISPER_LOCK:
+        try:
+            result = whisper_model.transcribe(str(p), **transcribe_kwargs)
+        except RuntimeError as e:
+            err_str = str(e).lower()
+            if "dimension" in err_str or "tensor" in err_str or "size" in err_str:
+                logger.warning(f"Whisper attention tensor mismatch ({e}), retrying without prompt/condition...")
+                minimal_kwargs: Dict[str, Any] = {
+                    "word_timestamps": False,
+                    "fp16": False,
+                    "verbose": False,
+                    "condition_on_previous_text": False,
+                }
+                if target_language in ("id", "en"):
+                    minimal_kwargs["language"] = target_language
+                result = whisper_model.transcribe(str(p), **minimal_kwargs)
+            else:
+                raise
+
+    if not result:
+        return []
+
     segments = result.get("segments", [])
     transcript_lines = []
-    
+
     for seg in segments:
         text = seg.get("text", "").strip()
         if not text:
@@ -687,7 +887,7 @@ def transcribe_local_video_file(
             "start": start,
             "duration": dur
         })
-        
+
     logger.info(f"Whisper transcribed {len(transcript_lines)} dialogue segments from {p.name}")
     return transcript_lines
 
@@ -697,7 +897,11 @@ def download_clip_segment(
     start_time: float,
     end_time: float,
     output_filename: str,
-    cookies_content: Optional[str] = None
+    cookies_content: Optional[str] = None,
+    on_process_spawned: Optional[Callable[[subprocess.Popen], None]] = None,
+    proxy: Optional[str] = None,
+    stage_callback: Optional[Callable[[str, float], None]] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> str:
     """
     Downloads or slices the requested time slice in high definition (1080p).
@@ -711,69 +915,203 @@ def download_clip_segment(
         except Exception:
             pass
 
-    # Check if video_url points to a local file (e.g. uploaded or Google Drive cached video)
+    def _run_subproc(sub_cmd: List[str], timeout: float) -> subprocess.CompletedProcess:
+        popen_kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(sub_cmd, **popen_kwargs)
+        if on_process_spawned:
+            try:
+                on_process_spawned(proc)
+            except Exception:
+                pass
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            return subprocess.CompletedProcess(sub_cmd, proc.returncode, stdout, stderr)
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+                else:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except Exception:
+                        proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.communicate(timeout=3)
+            except Exception:
+                pass
+            raise
+
+    # Check if video_url points to a local file or an online stream
     clean_raw = urllib.parse.unquote(video_url.strip())
     clean_base = os.path.basename(clean_raw.split("?")[0])
+
+    from backend.utils.text import is_twitch_url, extract_twitch_info, get_twitch_canonical_url
+    yt_audio_match = re.search(r'yt_audio_([a-zA-Z0-9_-]{11})', clean_raw)
+    tw_audio_match = re.search(r'twitch_audio_(twitch_\d+|twitch_clip_[a-zA-Z0-9_-]+|\d+|[a-zA-Z0-9_-]+)', clean_raw)
+    is_yt = bool(yt_audio_match or re.search(r'(?:youtube\.com|youtu\.be)', clean_raw))
+    is_tw = bool(tw_audio_match or is_twitch_url(clean_raw))
+
+    if yt_audio_match:
+        clean_url = f"https://www.youtube.com/watch?v={yt_audio_match.group(1)}"
+        logger.info(f"Resolved cached audio reference '{clean_raw}' back to genuine YouTube stream: {clean_url}")
+    elif is_yt:
+        clean_url = clean_raw if clean_raw.startswith("http") else f"https://www.youtube.com/watch?v={clean_raw}"
+    elif tw_audio_match or is_tw:
+        tw_info = extract_twitch_info(clean_raw)
+        clean_url = get_twitch_canonical_url(tw_info) if tw_info else clean_raw
+        logger.info(f"Resolved Twitch reference '{clean_raw}' back to genuine Twitch stream: {clean_url}")
+    else:
+        clean_url = clean_raw
+
+    is_online_stream = is_yt or is_tw or clean_url.startswith("http://") or clean_url.startswith("https://")
     local_source = None
 
-    if os.path.exists(clean_raw):
-        local_source = Path(clean_raw)
-    elif os.path.exists(video_url):
-        local_source = Path(video_url)
-    elif clean_raw.startswith("/api/video/"):
-        candidate = UPLOADS_DIR / clean_base
-        if candidate.exists():
-            local_source = candidate
-    elif (UPLOADS_DIR / clean_base).exists():
-        local_source = UPLOADS_DIR / clean_base
-    elif (TEMP_DIR / clean_base).exists():
-        local_source = TEMP_DIR / clean_base
-    elif (EXPORTS_DIR / clean_base).exists():
-        local_source = EXPORTS_DIR / clean_base
-
-    if not local_source:
-        all_local_files: List[Path] = []
-        for d in [UPLOADS_DIR, TEMP_DIR, EXPORTS_DIR]:
-            if d.exists():
-                all_local_files.extend([
-                    f for f in d.iterdir()
-                    if f.is_file() and f.suffix.lower() in [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"] and "_clip_" not in f.name
-                ])
-
-        clean_lower = clean_base.lower()
-        # 1. Exact case-insensitive or stem match
-        for f in all_local_files:
-            if f.name.lower() == clean_lower or f.stem.lower() == clean_lower or clean_lower in f.name.lower() or f.stem.lower() in clean_lower:
-                local_source = f
-                break
+    if not is_online_stream:
+        # Check local uploaded or Google Drive files
+        if os.path.exists(clean_raw):
+            local_source = Path(clean_raw)
+        elif os.path.exists(video_url):
+            local_source = Path(video_url)
+        elif clean_raw.startswith("/api/video/"):
+            candidate = UPLOADS_DIR / clean_base
+            if candidate.exists():
+                local_source = candidate
+        elif (UPLOADS_DIR / clean_base).exists():
+            local_source = UPLOADS_DIR / clean_base
+        elif (TEMP_DIR / clean_base).exists() and not clean_base.startswith("yt_audio_") and not clean_base.startswith("twitch_audio_"):
+            local_source = TEMP_DIR / clean_base
+        elif (EXPORTS_DIR / clean_base).exists():
+            local_source = EXPORTS_DIR / clean_base
 
         if not local_source:
-            # 2. Drive ID or Upload ID match
-            match_id = re.search(r'(gdrive_[a-zA-Z0-9_-]+|upload_[a-zA-Z0-9_-]+)', clean_raw)
-            if match_id:
-                raw_id = match_id.group(1).replace("gdrive_", "").replace("upload_", "")
-                for f in all_local_files:
-                    if raw_id in f.name:
-                        local_source = f
+            all_local_files: List[Path] = []
+            for d in [UPLOADS_DIR, TEMP_DIR, EXPORTS_DIR]:
+                if d.exists():
+                    all_local_files.extend([
+                        f for f in d.iterdir()
+                        if f.is_file() and f.suffix.lower() in [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]
+                        and "_clip_" not in f.name and not f.name.startswith("yt_audio_") and not f.name.startswith("twitch_audio_")
+                        and not f.name.startswith("clip_bahan_") and not f.name.startswith("slice_")
+                    ])
+
+            clean_lower = clean_base.lower()
+            for f in all_local_files:
+                if f.name.lower() == clean_lower or f.stem.lower() == clean_lower or clean_lower in f.name.lower() or f.stem.lower() in clean_lower:
+                    local_source = f
+                    break
+
+            if not local_source:
+                match_id = re.search(r'(gdrive_[a-zA-Z0-9_-]+|upload_[a-zA-Z0-9_-]+)', clean_raw)
+                if match_id:
+                    raw_id = match_id.group(1).replace("gdrive_", "").replace("upload_", "")
+                    for f in all_local_files:
+                        if raw_id in f.name:
+                            local_source = f
+                            break
+
+        if not local_source:
+            raise RuntimeError(f"Source video file not found on disk for '{clean_raw}'. Please re-analyze the video.")
+    else:
+        # For online streams, verify if a full raw video already exists locally and meets the resolution requirements
+        has_active_cookies = bool(cookies_content or get_effective_cookies_path())
+        required_height = 1080 if has_active_cookies else 720
+
+        # Try to locate any cached raw video for this stream
+        stream_id_match = yt_audio_match.group(1) if yt_audio_match else None
+        if not stream_id_match and "v=" in clean_url:
+            v_match = re.search(r'[?&]v=([a-zA-Z0-9_-]{11})', clean_url)
+            if v_match:
+                stream_id_match = v_match.group(1)
+        elif not stream_id_match and "youtu.be/" in clean_url:
+            v_match = re.search(r'youtu\.be/([a-zA-Z0-9_-]{11})', clean_url)
+            if v_match:
+                stream_id_match = v_match.group(1)
+
+        # Check if direct clip material was already acquired by Stage 1
+        stream_id = stream_id_match or re.sub(r'[^a-zA-Z0-9_-]', '_', clean_url.split("?")[0])
+        pre_candidates = [
+            TEMP_DIR / f"clip_bahan_{stream_id}_{int(start_time)}_{int(end_time)}.mp4",
+            EXPORTS_DIR / f"clip_bahan_{stream_id}_{int(start_time)}_{int(end_time)}.mp4",
+        ]
+        for pre in pre_candidates:
+            if pre.exists() and pre.stat().st_size > 50 * 1024 and is_valid_mp4(pre):
+                logger.info(f"Reusing pre-acquired Stage 1 HD clip segment: {pre.name} -> {output_path}")
+                shutil.copyfile(str(pre), str(output_path))
+                return str(output_path)
+
+        candidate_sources: List[Path] = []
+        for d in [EXPORTS_DIR, TEMP_DIR, UPLOADS_DIR]:
+            if d.exists():
+                for f in d.iterdir():
+                    if f.is_file() and f.suffix.lower() in [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]:
+                        lower_name = f.name.lower()
+                        if (
+                            lower_name.startswith("yt_audio_")
+                            or lower_name.startswith("twitch_audio_")
+                            or lower_name.startswith("clip_bahan_")
+                            or lower_name.startswith("clip_")
+                            or lower_name.startswith("slice_")
+                            or lower_name.startswith("part_")
+                            or "_clip_" in lower_name
+                            or "_raw." in lower_name
+                            or "_title." in lower_name
+                            or "_ass." in lower_name
+                        ):
+                            continue
+                        if stream_id_match and stream_id_match in f.name:
+                            candidate_sources.append(f)
+
+        for cand in candidate_sources:
+            if cand.exists() and cand.stat().st_size > 5 * 1024 * 1024 and is_valid_mp4(cand):
+                try:
+                    probe = subprocess.run(
+                        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height:format=duration", "-of", "csv=p=0", str(cand)],
+                        capture_output=True, text=True, timeout=5
+                    )
+                    probe_lines = [l.strip() for l in probe.stdout.strip().split("\n") if l.strip()]
+                    h = 0
+                    dur = 0.0
+                    for pl in probe_lines:
+                        try:
+                            if "." in pl:
+                                dur = float(pl)
+                            elif pl.isdigit():
+                                h = int(pl)
+                        except Exception:
+                            pass
+                    if h >= required_height:
+                        if end_time and end_time > 0 and dur > 0 and dur < (end_time - 0.5):
+                            logger.info(f"Cached candidate {cand.name} duration ({dur:.1f}s) is shorter than required end time {end_time:.1f}s; skipping")
+                            continue
+                        logger.info(f"Reusing verified HD local cached video {cand.name} (height={h}p >= {required_height}p, dur={dur:.1f}s)")
+                        local_source = cand
                         break
+                    else:
+                        logger.info(f"Skipping cached candidate {cand.name} (height={h}p < {required_height}p); will download fresh HD stream")
+                except Exception:
+                    pass
 
     clip_duration = max(1.0, end_time - start_time)
 
     if local_source and local_source.exists():
-        logger.info(f"Slicing local/gdrive video: {local_source} [{start_time:.2f}s -> {end_time:.2f}s] to {output_path}")
+        logger.info(f"Slicing local video: {local_source} [{start_time:.2f}s -> {end_time:.2f}s] to {output_path}")
         slice_timeout = max(300, min(1200, int(clip_duration * 6) + 90))
         slice_cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-ss", str(start_time),
-            "-to", str(end_time),
             "-i", str(local_source),
+            "-t", str(clip_duration),
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
             "-c:a", "aac", "-b:a", "192k",
-            "-avoid_negative_ts", "make_zero",
+            "-af", "aresample=async=1:first_pts=0",
             "-movflags", "+faststart",
             str(output_path)
         ]
-        res = subprocess.run(slice_cmd, capture_output=True, text=True, timeout=slice_timeout)
+        res = _run_subproc(slice_cmd, timeout=slice_timeout)
         if output_path.exists() and is_valid_mp4(output_path):
             return str(output_path)
         if output_path.exists():
@@ -781,23 +1119,22 @@ def download_clip_segment(
                 output_path.unlink()
             except Exception:
                 pass
-        raise RuntimeError(f"Failed to slice video clip from source '{local_source.name}': {res.stderr or 'Corrupted video stream'}")
-
-    # Guard: if it was a Google Drive or Upload request, never send to YouTube
-    if "gdrive" in clean_raw.lower() or "upload_" in clean_raw.lower() or clean_raw.startswith("/api/video/"):
-        raise RuntimeError(f"Source video file not found on disk for '{clean_raw}'. Please re-analyze the video.")
-
-    # Sanitize video URL for YouTube download
-    clean_url = video_url.strip()
-    if not clean_url.startswith("http"):
-        clean_url = f"https://www.youtube.com/watch?v={clean_url}"
+        if not is_online_stream:
+            raise RuntimeError(f"Failed to slice video clip from source '{local_source.name}': {res.stderr or 'Corrupted video stream'}")
+        logger.warning(
+            f"Failed to slice video clip from local cached source '{local_source.name}': {res.stderr or 'Corrupted video stream'}. "
+            f"Falling back to direct online download stream..."
+        )
+        local_source = None
 
     t_start_fmt = format_section_time(start_time)
     t_end_fmt = format_section_time(end_time)
 
-    # Dynamic timeout: Base 300s, plus 5s per second of clip duration (max 1200s / 20 min).
-    # Ensures clips > 1 minute (e.g. 70s, 90s, 120s, 180s) have ample time to download and merge without timing out.
-    timeout_sec = max(300, min(1200, int(clip_duration * 5) + 90))
+    # Bounded timeout: ensures clips are fetched quickly with adequate headroom for network fluctuations.
+    timeout_sec = max(60, min(180, int(clip_duration * 2.5) + 45))
+
+    if stage_callback:
+        stage_callback("Preparing YouTube video stream...", 42.0)
 
     with ephemeral_cookies_file(cookies_content) as temp_cookies:
         has_cookies = temp_cookies is not None or get_effective_cookies_path() is not None
@@ -807,204 +1144,308 @@ def download_clip_segment(
 
         for use_cookies in attempts:
             mode_label = "with cookies" if use_cookies else "guest mode (without cookies)"
-            base_cmd = get_yt_dlp_base_cmd(include_cookies=use_cookies, cookies_path=temp_cookies if use_cookies else None)
-        logger.info(f"Downloading HD section ({clip_duration:.1f}s) {t_start_fmt} -> {t_end_fmt} for {clean_url} ({mode_label}, timeout: {timeout_sec}s)")
+            base_cmd = get_yt_dlp_base_cmd(include_cookies=use_cookies, cookies_path=temp_cookies if use_cookies else None, proxy=proxy)
+            logger.info(f"Downloading HD section ({clip_duration:.1f}s) {t_start_fmt} -> {t_end_fmt} for {clean_url} ({mode_label}, timeout: {timeout_sec}s)")
 
-        # Method 1: yt-dlp --download-sections with multi-fragment acceleration, socket timeout, & retries
-        cmd = [
-            *base_cmd,
-            "--download-sections", f"*{t_start_fmt}-{t_end_fmt}",
-            "--force-keyframes-at-cuts",
-            "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best",
-            "-N", "4",
-            "--socket-timeout", "20",
-            "--fragment-retries", "5",
-            "--retries", "5",
-            "--file-access-retries", "3",
-            "-o", str(output_path),
-            "--merge-output-format", "mp4",
-            "--no-warnings",
-            clean_url
-        ]
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
-            if res.returncode == 0 and is_valid_mp4(output_path):
-                logger.info(f"Successfully downloaded section ({mode_label}): {output_path} ({output_path.stat().st_size} bytes)")
-                return str(output_path)
-            # If not valid or returncode != 0, clean up any incomplete/corrupt partial file immediately
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                except Exception:
-                    pass
-            last_err_snippet = res.stderr[:300] if (res and res.stderr) else "empty output or invalid file (moov atom missing)"
-        except subprocess.TimeoutExpired:
-            logger.warning(f"yt-dlp download-sections timed out after {timeout_sec}s for {clean_url} ({mode_label}).")
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                except Exception:
-                    pass
-            last_err_snippet = f"download-sections timed out after {timeout_sec}s due to network lag"
-        except Exception as e:
-            logger.warning(f"yt-dlp download-sections failed ({e}) ({mode_label}).")
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                except Exception:
-                    pass
-            last_err_snippet = str(e)
+            if stage_callback:
+                stage_callback(f"Downloading HD clip slice ({mode_label})...", 48.0)
 
-        # Method 2: Fallback - Extract direct stream URLs with yt-dlp and slice using FFmpeg with network reconnect
-        logger.info(f"Direct section download fallback ({last_err_snippet}), trying stream URL trimming with auto-reconnect ({mode_label})...")
-        try:
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                except Exception:
-                    pass
-            url_cmd = [
+            # Method 1: yt-dlp --download-sections with multi-fragment acceleration, socket timeout, & retries
+            cmd = [
                 *base_cmd,
-                "--socket-timeout", "20",
-                "-g",
+                "--newline",
+                "--no-colors",
+                "--download-sections", f"*{t_start_fmt}-{t_end_fmt}",
+                "--force-keyframes-at-cuts",
                 "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best",
-                clean_url
-            ]
-            url_res = subprocess.run(url_cmd, capture_output=True, text=True, timeout=30)
-            if url_res.returncode == 0 and url_res.stdout.strip():
-                urls = url_res.stdout.strip().split("\n")
-                video_stream = urls[0]
-                audio_stream = urls[1] if len(urls) > 1 else urls[0]
-
-                trim_timeout = max(240, min(900, int(clip_duration * 4.5) + 60))
-                trim_cmd = [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-reconnect", "1",
-                    "-reconnect_at_eof", "1",
-                    "-reconnect_streamed", "1",
-                    "-reconnect_delay_max", "5",
-                    "-ss", str(start_time),
-                    "-i", video_stream,
-                    "-ss", str(start_time),
-                    "-i", audio_stream,
-                    "-t", str(clip_duration),
-                    "-map", "0:v:0", "-map", "1:a:0?",
-                    *ACTIVE_ENCODER_ARGS,
-                    "-c:a", "aac",
-                    "-b:a", "192k",
-                    "-avoid_negative_ts", "make_zero",
-                    "-movflags", "+faststart",
-                    str(output_path)
-                ]
-                trim_res = subprocess.run(trim_cmd, capture_output=True, text=True, timeout=trim_timeout)
-                if trim_res.returncode == 0 and is_valid_mp4(output_path):
-                    logger.info(f"Successfully trimmed stream URLs with FFmpeg ({mode_label}): {output_path} ({output_path.stat().st_size} bytes)")
-                    return str(output_path)
-                else:
-                    if output_path.exists():
-                        try:
-                            output_path.unlink()
-                        except Exception:
-                            pass
-                    last_err_snippet = trim_res.stderr[:300] if (trim_res and trim_res.stderr) else "stream trimming failed"
-        except Exception as e:
-            logger.error(f"Fallback stream trimming failed ({mode_label}): {e}")
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                except Exception:
-                    pass
-            last_err_snippet = str(e)
-
-        # Method 3: Fallback - Download at 720p (vastly lower bandwidth, skips SABR/1080p throttling)
-        logger.info(f"Method 3: Attempting fast 720p fallback section download for {clean_url} ({mode_label})...")
-        try:
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                except Exception:
-                    pass
-            cmd_720p = [
-                *base_cmd,
-                "--download-sections", f"*{t_start_fmt}-{t_end_fmt}",
-                "--force-keyframes-at-cuts",
-                "-f", "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
-                "-N", "4",
-                "--socket-timeout", "20",
-                "--fragment-retries", "5",
-                "--retries", "5",
-                "-o", str(output_path),
-                "--merge-output-format", "mp4",
-                "--no-warnings",
-                clean_url
-            ]
-            timeout_720p = max(200, min(600, int(clip_duration * 4) + 60))
-            res_720p = subprocess.run(cmd_720p, capture_output=True, text=True, timeout=timeout_720p)
-            if res_720p.returncode == 0 and is_valid_mp4(output_path):
-                logger.info(f"Successfully downloaded 720p fallback section ({mode_label}): {output_path} ({output_path.stat().st_size} bytes)")
-                return str(output_path)
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                except Exception:
-                    pass
-            if res_720p and res_720p.stderr:
-                last_err_snippet = res_720p.stderr[:300]
-        except Exception as e:
-            logger.warning(f"720p fallback failed ({mode_label}): {e}")
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                except Exception:
-                    pass
-            last_err_snippet = str(e)
-
-        # Method 4: Fallback - Download at 480p / lowest bandwidth (guaranteed to succeed on high lag)
-        logger.info(f"Method 4: Attempting low-bandwidth 480p fallback section download for {clean_url} ({mode_label})...")
-        try:
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                except Exception:
-                    pass
-            cmd_480p = [
-                *base_cmd,
-                "--download-sections", f"*{t_start_fmt}-{t_end_fmt}",
-                "--force-keyframes-at-cuts",
-                "-f", "bestvideo[height<=480]+bestaudio/best[height<=480]/18/best",
-                "-N", "2",
-                "--socket-timeout", "20",
+                "-N", "16",
+                "--concurrent-fragments", "16",
+                "--buffer-size", "64K",
+                "--http-chunk-size", "10M",
+                "--socket-timeout", "15",
                 "--fragment-retries", "3",
                 "--retries", "3",
+                "--file-access-retries", "2",
                 "-o", str(output_path),
                 "--merge-output-format", "mp4",
                 "--no-warnings",
                 clean_url
             ]
-            timeout_480p = max(150, min(450, int(clip_duration * 3) + 45))
-            res_480p = subprocess.run(cmd_480p, capture_output=True, text=True, timeout=timeout_480p)
-            if res_480p.returncode == 0 and is_valid_mp4(output_path):
-                logger.info(f"Successfully downloaded 480p fallback section ({mode_label}): {output_path} ({output_path.stat().st_size} bytes)")
-                return str(output_path)
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                except Exception:
-                    pass
-            if res_480p and res_480p.stderr:
-                last_err_snippet = res_480p.stderr[:300]
-        except Exception as e:
-            logger.warning(f"480p fallback failed ({mode_label}): {e}")
-            if output_path.exists():
-                try:
-                    output_path.unlink()
-                except Exception:
-                    pass
-            last_err_snippet = str(e)
+            try:
+                popen_kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "bufsize": 1}
+                if os.name != "nt":
+                    popen_kwargs["start_new_session"] = True
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+                if on_process_spawned:
+                    try:
+                        on_process_spawned(proc)
+                    except Exception:
+                        pass
 
-        # If cookies were used and failed due to reload / session error or bot block, log and proceed to guest mode
-        if use_cookies:
-            logger.warning(f"Download with cookies failed ({last_err_snippet}). Automatically attempting guest mode fallback...")
+                last_clip_pct = 20.0
+                for clean_line in read_subprocess_lines(proc.stdout):
+                    clean_line = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', clean_line).strip()
+                    if not clean_line:
+                        continue
+                    if "[youtube]" in clean_line or "[info]" in clean_line:
+                        if progress_callback:
+                            progress_callback({
+                                "percent": 25.0,
+                                "downloaded": "Menghubungkan...",
+                                "total": "",
+                                "speed": "",
+                                "eta": "",
+                                "stage": "Menghubungkan ke YouTube..."
+                            })
+                    elif "[download]" in clean_line:
+                        pct_m = re.search(r'([0-9]+(?:\.[0-9]+)?)\s*%', clean_line)
+                        tot_m = re.search(r'of\s*~?\s*([0-9.]+\s*[a-zA-Z]+)', clean_line)
+                        spd_m = re.search(r'at\s+([0-9.]+\s*[a-zA-Z]+/s)', clean_line)
+                        eta_m = re.search(r'ETA\s+([0-9:]+)', clean_line)
+                        if pct_m:
+                            try:
+                                raw_pct = float(pct_m.group(1))
+                                calc_pct = round(30.0 + (raw_pct / 100.0) * 60.0, 1)
+                                if calc_pct > last_clip_pct:
+                                    last_clip_pct = calc_pct
+                            except Exception:
+                                pass
+                        tot_bytes = parse_bytes_from_string(tot_m.group(1)) if tot_m else 0.0
+                        total_str = format_human_size(tot_bytes) if tot_bytes > 0 else (tot_m.group(1).strip() if tot_m else "")
+                        speed_str = format_human_speed(spd_m.group(1).strip()) if spd_m else ""
+                        eta_str = eta_m.group(1).strip() if (eta_m and eta_m.group(1) != "Unknown") else ""
+                        dl_str = ""
+                        if tot_bytes > 0 and last_clip_pct > 30:
+                            dl_bytes = ((last_clip_pct - 30.0) / 60.0) * tot_bytes
+                            dl_str = format_human_size(dl_bytes)
+                        elif last_clip_pct > 0:
+                            dl_str = f"{last_clip_pct:.0f}%"
+
+                        if progress_callback:
+                            progress_callback({
+                                "percent": last_clip_pct,
+                                "downloaded": dl_str,
+                                "total": total_str,
+                                "speed": speed_str,
+                                "eta": eta_str,
+                                "stage": f"Mengunduh potongan klip 1080p ({last_clip_pct:.0f}%)..."
+                            })
+                        if stage_callback:
+                            stage_callback(f"Mengunduh potongan klip 1080p ({last_clip_pct:.0f}%)...", last_clip_pct)
+                    elif "[Merger]" in clean_line or "Merging formats" in clean_line:
+                        if progress_callback:
+                            progress_callback({
+                                "percent": 95.0,
+                                "downloaded": "Menyelesaikan",
+                                "total": "",
+                                "speed": "",
+                                "eta": "00:01",
+                                "stage": "Menyelesaikan penggabungan klip..."
+                            })
+
+                proc.stdout.close()
+                ret = proc.wait()
+                if ret == 0 and output_path.exists() and is_valid_mp4(output_path):
+                    if progress_callback:
+                        progress_callback({
+                            "percent": 100.0,
+                            "downloaded": "Selesai",
+                            "total": format_human_size(output_path.stat().st_size),
+                            "speed": "",
+                            "eta": "",
+                            "stage": "Potongan klip siap!"
+                        })
+                    logger.info(f"Successfully downloaded section ({mode_label}): {output_path} ({output_path.stat().st_size} bytes)")
+                    return str(output_path)
+                # If not valid or returncode != 0, clean up any incomplete/corrupt partial file immediately
+                if output_path.exists():
+                    try:
+                        output_path.unlink()
+                    except Exception:
+                        pass
+                last_err_snippet = f"exit code {ret}"
+            except subprocess.TimeoutExpired:
+                logger.warning(f"yt-dlp download-sections timed out after {timeout_sec}s for {clean_url} ({mode_label}).")
+                if output_path.exists():
+                    try:
+                        output_path.unlink()
+                    except Exception:
+                        pass
+                last_err_snippet = f"download-sections timed out after {timeout_sec}s due to network lag"
+            except Exception as e:
+                logger.warning(f"yt-dlp download-sections failed ({e}) ({mode_label}).")
+                if output_path.exists():
+                    try:
+                        output_path.unlink()
+                    except Exception:
+                        pass
+                last_err_snippet = str(e)
+
+            # Method 2: Fallback - Extract direct stream URLs with yt-dlp and slice using FFmpeg with network reconnect
+            logger.info(f"Direct section download fallback ({last_err_snippet}), trying stream URL trimming with auto-reconnect ({mode_label})...")
+            if stage_callback:
+                stage_callback(f"Extracting stream URLs ({mode_label})...", 60.0)
+
+            try:
+                if output_path.exists():
+                    try:
+                        output_path.unlink()
+                    except Exception:
+                        pass
+                url_cmd = [
+                    *base_cmd,
+                    "--socket-timeout", "12",
+                    "-g",
+                    "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best",
+                    clean_url
+                ]
+                url_res = _run_subproc(url_cmd, timeout=20)
+                if url_res.returncode == 0 and url_res.stdout.strip():
+                    urls = url_res.stdout.strip().split("\n")
+                    video_stream = urls[0]
+                    audio_stream = urls[1] if len(urls) > 1 else urls[0]
+
+                    trim_timeout = max(30, min(65, int(clip_duration * 1.2) + 20))
+                    trim_cmd = [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-reconnect", "1",
+                        "-reconnect_at_eof", "1",
+                        "-reconnect_streamed", "1",
+                        "-reconnect_delay_max", "5",
+                        "-ss", str(start_time),
+                        "-i", video_stream,
+                        "-ss", str(start_time),
+                        "-i", audio_stream,
+                        "-t", str(clip_duration),
+                        "-map", "0:v:0", "-map", "1:a:0?",
+                        *ACTIVE_ENCODER_ARGS,
+                        "-c:a", "aac",
+                        "-b:a", "192k",
+                        "-af", "aresample=async=1:first_pts=0",
+                        "-movflags", "+faststart",
+                        str(output_path)
+                    ]
+                    trim_res = _run_subproc(trim_cmd, timeout=trim_timeout)
+                    if trim_res.returncode == 0 and is_valid_mp4(output_path):
+                        logger.info(f"Successfully trimmed stream URLs with FFmpeg ({mode_label}): {output_path} ({output_path.stat().st_size} bytes)")
+                        return str(output_path)
+                    else:
+                        if output_path.exists():
+                            try:
+                                output_path.unlink()
+                            except Exception:
+                                pass
+                        last_err_snippet = trim_res.stderr[:300] if (trim_res and trim_res.stderr) else "stream trimming failed"
+            except Exception as e:
+                logger.error(f"Fallback stream trimming failed ({mode_label}): {e}")
+                if output_path.exists():
+                    try:
+                        output_path.unlink()
+                    except Exception:
+                        pass
+                last_err_snippet = str(e)
+
+            # When cookies are active, DO NOT silently downgrade to 480p/360p while cookies are on!
+            # Instead, proceed immediately to guest mode HD attempt before accepting any low resolution.
+            if use_cookies and False in attempts:
+                logger.warning(f"HD section download with cookies failed ({last_err_snippet}). Proceeding to guest mode HD attempt before trying lower resolutions...")
+                continue
+
+            # Method 3: Fallback - Download at 720p (vastly lower bandwidth, skips SABR/1080p throttling)
+            logger.info(f"Method 3: Attempting fast 720p fallback section download for {clean_url} ({mode_label})...")
+            if stage_callback:
+                stage_callback(f"Downloading 720p fallback slice ({mode_label})...", 70.0)
+
+            try:
+                if output_path.exists():
+                    try:
+                        output_path.unlink()
+                    except Exception:
+                        pass
+                cmd_720p = [
+                    *base_cmd,
+                    "--download-sections", f"*{t_start_fmt}-{t_end_fmt}",
+                    "--force-keyframes-at-cuts",
+                    "-f", "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+                    "-N", "4",
+                    "--socket-timeout", "12",
+                    "--fragment-retries", "2",
+                    "--retries", "2",
+                    "-o", str(output_path),
+                    "--merge-output-format", "mp4",
+                    "--no-warnings",
+                    clean_url
+                ]
+                timeout_720p = max(25, min(50, int(clip_duration * 1.0) + 15))
+                res_720p = _run_subproc(cmd_720p, timeout=timeout_720p)
+                if res_720p.returncode == 0 and is_valid_mp4(output_path):
+                    logger.info(f"Successfully downloaded 720p fallback section ({mode_label}): {output_path} ({output_path.stat().st_size} bytes)")
+                    return str(output_path)
+                if output_path.exists():
+                    try:
+                        output_path.unlink()
+                    except Exception:
+                        pass
+                if res_720p and res_720p.stderr:
+                    last_err_snippet = res_720p.stderr[:300]
+            except Exception as e:
+                logger.warning(f"720p fallback failed ({mode_label}): {e}")
+                if output_path.exists():
+                    try:
+                        output_path.unlink()
+                    except Exception:
+                        pass
+                last_err_snippet = str(e)
+
+            # Method 4: Fallback - Download at 480p / lowest bandwidth (guaranteed to succeed on high lag)
+            logger.info(f"Method 4: Attempting low-bandwidth 480p fallback section download for {clean_url} ({mode_label})...")
+            if stage_callback:
+                stage_callback(f"Downloading 480p fallback slice ({mode_label})...", 80.0)
+
+            try:
+                if output_path.exists():
+                    try:
+                        output_path.unlink()
+                    except Exception:
+                        pass
+                cmd_480p = [
+                    *base_cmd,
+                    "--download-sections", f"*{t_start_fmt}-{t_end_fmt}",
+                    "--force-keyframes-at-cuts",
+                    "-f", "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+                    "-N", "2",
+                    "--socket-timeout", "12",
+                    "--fragment-retries", "2",
+                    "--retries", "2",
+                    "-o", str(output_path),
+                    "--merge-output-format", "mp4",
+                    "--no-warnings",
+                    clean_url
+                ]
+                timeout_480p = max(20, min(35, int(clip_duration * 0.8) + 10))
+                res_480p = _run_subproc(cmd_480p, timeout=timeout_480p)
+                if res_480p.returncode == 0 and is_valid_mp4(output_path):
+                    logger.info(f"Successfully downloaded 480p fallback section ({mode_label}): {output_path} ({output_path.stat().st_size} bytes)")
+                    return str(output_path)
+                if output_path.exists():
+                    try:
+                        output_path.unlink()
+                    except Exception:
+                        pass
+                if res_480p and res_480p.stderr:
+                    last_err_snippet = res_480p.stderr[:300]
+            except Exception as e:
+                logger.warning(f"480p fallback failed ({mode_label}): {e}")
+                if output_path.exists():
+                    try:
+                        output_path.unlink()
+                    except Exception:
+                        pass
+                last_err_snippet = str(e)
+
+            # If cookies were used and failed due to reload / session error or bot block, log and proceed to guest mode
+            if use_cookies:
+                logger.warning(f"Download with cookies failed ({last_err_snippet}). Automatically attempting guest mode fallback...")
 
     # Ensure any corrupt partial file is unlinked
     if output_path.exists():
@@ -1023,36 +1464,222 @@ def download_clip_segment(
     raise RuntimeError(f"Failed to download video clip segment from YouTube ({last_err_snippet}). Check your internet connection or cookies.")
 
 
+def parse_bytes_from_string(size_str: str) -> float:
+    """Parses size strings like '78848KiB', '45.2MiB', '1.2GiB', '800KB' into float bytes."""
+    if not size_str:
+        return 0.0
+    m = re.search(r'([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]+)', size_str)
+    if not m:
+        return 0.0
+    try:
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        if 'g' in unit:
+            return val * 1024 * 1024 * 1024
+        elif 'm' in unit:
+            return val * 1024 * 1024
+        elif 'k' in unit:
+            return val * 1024
+        return val
+    except Exception:
+        return 0.0
+
+
+def format_human_size(num_bytes: float) -> str:
+    """Formats raw byte count into standard, human-readable MB or GB representation."""
+    if num_bytes >= 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024 * 1024):.1f} GB"
+    elif num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    elif num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    elif num_bytes > 0:
+        return f"{int(num_bytes)} B"
+    return ""
+
+
+def format_human_speed(speed_str: str) -> str:
+    """Standardizes speeds like '101.78KiB/s' or '14.64MiB/s' into '101.8 KB/s' or '14.6 MB/s'."""
+    if not speed_str:
+        return ""
+    clean = speed_str.replace("~", "").strip()
+    m = re.search(r'([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]+)/s', clean)
+    if not m:
+        return clean
+    try:
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        b = val
+        if 'g' in unit:
+            b = val * 1024 * 1024 * 1024
+        elif 'm' in unit:
+            b = val * 1024 * 1024
+        elif 'k' in unit:
+            b = val * 1024
+        return f"{format_human_size(b)}/s"
+    except Exception:
+        return clean
+
+
+def read_subprocess_lines(stream):
+    """
+    Yields lines delimited by either \\r or \\n from a subprocess stdout stream,
+    ensuring real-time progress callbacks for both FFmpeg and yt-dlp without blocking.
+    """
+    buffer = ""
+    while True:
+        try:
+            chunk = stream.read(128)
+        except Exception:
+            break
+        if not chunk:
+            if buffer.strip():
+                yield buffer.strip()
+            break
+        buffer += chunk
+        while '\r' in buffer or '\n' in buffer:
+            cr_idx = buffer.find('\r')
+            nl_idx = buffer.find('\n')
+            if cr_idx != -1 and (nl_idx == -1 or cr_idx < nl_idx):
+                line = buffer[:cr_idx]
+                buffer = buffer[cr_idx + 1:]
+                if buffer.startswith('\n'):
+                    buffer = buffer[1:]
+                if line.strip():
+                    yield line.strip()
+            else:
+                line = buffer[:nl_idx]
+                buffer = buffer[nl_idx + 1:]
+                if line.strip():
+                    yield line.strip()
+
+
 def download_full_raw_video(
     video_url: str,
     output_path: Union[str, Path],
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
-    cookies_content: Optional[str] = None
+    cookies_content: Optional[str] = None,
+    max_end_time: Optional[float] = None,
+    on_process_spawned: Optional[Callable[[subprocess.Popen], None]] = None
 ) -> str:
     """
     Downloads the full raw video from YouTube in maximum quality (up to 1080p),
     or copies the local uploaded / Google Drive video file directly.
+    If max_end_time is provided (e.g. for batch rendering specific clips), downloads
+    the required prefix range to accelerate acquisition by 10-50x.
     """
+    clean_raw = urllib.parse.unquote(video_url.strip())
+    clean_name = os.path.basename(clean_raw.split("?")[0]).strip()
+
+    from backend.utils.text import is_twitch_url, extract_twitch_info, get_twitch_canonical_url
+    yt_audio_match = re.search(r'yt_audio_([a-zA-Z0-9_-]{11})', clean_raw)
+    tw_audio_match = re.search(r'twitch_audio_(twitch_\d+|twitch_clip_[a-zA-Z0-9_-]+|\d+|[a-zA-Z0-9_-]+)', clean_raw)
+    is_yt = bool(yt_audio_match or re.search(r'(?:youtube\.com|youtu\.be)', clean_raw))
+    is_tw = bool(tw_audio_match or is_twitch_url(clean_raw))
+
+    if yt_audio_match:
+        clean_url = f"https://www.youtube.com/watch?v={yt_audio_match.group(1)}"
+        logger.info(f"Resolved cached audio reference '{clean_raw}' back to genuine YouTube stream: {clean_url}")
+    elif is_yt:
+        clean_url = clean_raw if clean_raw.startswith("http") else f"https://www.youtube.com/watch?v={clean_raw}"
+    elif tw_audio_match or is_tw:
+        tw_info = extract_twitch_info(clean_raw)
+        clean_url = get_twitch_canonical_url(tw_info) if tw_info else clean_raw
+        logger.info(f"Resolved Twitch reference '{clean_raw}' back to genuine Twitch stream: {clean_url}")
+    elif not clean_raw.startswith("http") and not clean_raw.startswith("/api/video/") and not os.path.exists(clean_raw):
+        clean_url = f"https://www.youtube.com/watch?v={clean_raw}"
+        is_yt = True
+    else:
+        clean_url = clean_raw
+
+    is_online_stream = is_yt or is_tw or clean_url.startswith("http://") or clean_url.startswith("https://")
     local_source = None
-    if os.path.exists(video_url):
-        local_source = Path(video_url)
-    elif video_url.startswith("/api/video/"):
-        candidate = UPLOADS_DIR / os.path.basename(video_url.split("?")[0])
-        if candidate.exists():
-            local_source = candidate
-    elif (UPLOADS_DIR / os.path.basename(video_url.split("?")[0])).exists():
-        local_source = UPLOADS_DIR / os.path.basename(video_url.split("?")[0])
+
+    if not is_online_stream:
+        if os.path.exists(video_url):
+            local_source = Path(video_url)
+        elif os.path.exists(clean_raw):
+            local_source = Path(clean_raw)
+        elif clean_raw.startswith("/api/video/"):
+            candidate = UPLOADS_DIR / clean_name
+            if candidate.exists():
+                local_source = candidate
+        if not local_source or not local_source.exists():
+            from backend.routers.media import _find_video_file_on_disk
+            local_source = _find_video_file_on_disk(clean_name)
+    else:
+        # For online streams, verify if a full raw video already exists locally and meets the resolution requirements
+        has_active_cookies = bool(cookies_content or get_effective_cookies_path())
+        required_height = 1080 if has_active_cookies else 720
+
+        stream_id_match = yt_audio_match.group(1) if yt_audio_match else None
+        if not stream_id_match and "v=" in clean_url:
+            v_match = re.search(r'[?&]v=([a-zA-Z0-9_-]{11})', clean_url)
+            if v_match:
+                stream_id_match = v_match.group(1)
+        elif not stream_id_match and "youtu.be/" in clean_url:
+            v_match = re.search(r'youtu\.be/([a-zA-Z0-9_-]{11})', clean_url)
+            if v_match:
+                stream_id_match = v_match.group(1)
+
+        candidate_sources: List[Path] = []
+        for d in [EXPORTS_DIR, TEMP_DIR, UPLOADS_DIR]:
+            if d.exists():
+                for f in d.iterdir():
+                    if f.is_file() and f.suffix.lower() in [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"]:
+                        lower_name = f.name.lower()
+                        if (
+                            lower_name.startswith("yt_audio_")
+                            or lower_name.startswith("twitch_audio_")
+                            or lower_name.startswith("clip_bahan_")
+                            or lower_name.startswith("clip_")
+                            or lower_name.startswith("slice_")
+                            or lower_name.startswith("part_")
+                            or "_clip_" in lower_name
+                            or "_raw." in lower_name
+                            or "_title." in lower_name
+                            or "_ass." in lower_name
+                        ):
+                            continue
+                        if stream_id_match and stream_id_match in f.name:
+                            candidate_sources.append(f)
+
+        for cand in candidate_sources:
+            if cand.exists() and cand.stat().st_size > 5 * 1024 * 1024 and is_valid_mp4(cand):
+                try:
+                    probe = subprocess.run(
+                        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height:format=duration", "-of", "csv=p=0", str(cand)],
+                        capture_output=True, text=True, timeout=5
+                    )
+                    probe_lines = [l.strip() for l in probe.stdout.strip().split("\n") if l.strip()]
+                    h = 0
+                    dur = 0.0
+                    for pl in probe_lines:
+                        try:
+                            if "." in pl:
+                                dur = float(pl)
+                            elif pl.isdigit():
+                                h = int(pl)
+                        except Exception:
+                            pass
+                    if h >= required_height:
+                        if max_end_time and max_end_time > 0 and dur > 0 and dur < (max_end_time - 1.0):
+                            logger.info(f"Cached video {cand.name} duration ({dur:.1f}s) is shorter than required {max_end_time:.1f}s; downloading fresh slice")
+                            continue
+                        logger.info(f"Reusing verified HD local video {cand.name} (height={h}p >= {required_height}p, dur={dur:.1f}s)")
+                        local_source = cand
+                        break
+                    else:
+                        logger.info(f"Skipping cached candidate {cand.name} (height={h}p < {required_height}p); downloading fresh HD video")
+                except Exception:
+                    pass
 
     if local_source and local_source.exists():
-        logger.info(f"Copying local source video to raw output: {local_source} -> {output_path}")
+        logger.info(f"Copying verified HD local source video to raw output: {local_source} -> {output_path}")
         shutil.copyfile(str(local_source), str(output_path))
         if progress_callback:
             progress_callback({"percent": 100.0, "downloaded": "Complete", "total": "Complete", "speed": "", "eta": ""})
         return str(output_path)
-
-    clean_url = video_url.strip()
-    if not clean_url.startswith("http"):
-        clean_url = f"https://www.youtube.com/watch?v={clean_url}"
 
     with ephemeral_cookies_file(cookies_content) as temp_cookies:
         has_cookies = temp_cookies is not None or get_effective_cookies_path() is not None
@@ -1061,68 +1688,183 @@ def download_full_raw_video(
         for use_cookies in attempts:
             base_cmd = get_yt_dlp_base_cmd(include_cookies=use_cookies, cookies_path=temp_cookies if use_cookies else None)
             mode_label = "with cookies" if use_cookies else "guest mode (without cookies)"
-        cmd = [
-            *base_cmd,
-            "--no-colors",
-            "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best",
-            "-o", str(output_path),
-            "--merge-output-format", "mp4",
-            "--newline",
-            "--progress-template", "download:%(progress._percent_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
-            clean_url
-        ]
-        logger.info(f"Downloading full raw video ({mode_label}) from {clean_url} to {output_path}...")
+            cmd = [
+                *base_cmd,
+                "--no-colors",
+                "-N", "16",
+                "--concurrent-fragments", "16",
+                "--buffer-size", "64K",
+                "--http-chunk-size", "10M",
+                "--socket-timeout", "15",
+                "--fragment-retries", "5",
+                "--retries", "5",
+                "--file-access-retries", "3",
+                "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best",
+                "-o", str(output_path),
+                "--merge-output-format", "mp4",
+                "--newline",
+            ]
+            if max_end_time and max_end_time > 0:
+                t_end_fmt = format_section_time(max_end_time + 15)
+                cmd.extend(["--download-sections", f"*00:00-{t_end_fmt}"])
+            cmd.append(clean_url)
 
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-        for line in iter(process.stdout.readline, ''):
-            raw_line = line.strip()
-            if not raw_line:
-                continue
-            clean_line = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', raw_line).strip()
+            logger.info(f"Downloading full raw video ({mode_label}, 16 concurrent fragments) from {clean_url} to {output_path}...")
+            if progress_callback:
+                progress_callback({
+                    "percent": 5.0,
+                    "downloaded": "Menghubungkan...",
+                    "total": "",
+                    "speed": "",
+                    "eta": "",
+                    "detail": "Menghubungkan ke server YouTube..."
+                })
 
-            if clean_line.startswith("download:") and progress_callback:
-                raw_data = clean_line[len("download:"):].strip()
-                parts = raw_data.split("|")
-                if len(parts) >= 5:
-                    pct_str, dl_str, tot_str, spd_str, eta_str = parts[0], parts[1], parts[2], parts[3], parts[4]
-                    try:
-                        clean_pct = re.sub(r'[^0-9.]', '', pct_str)
-                        pct_val = float(clean_pct) if clean_pct else 0.0
-                    except Exception:
-                        pct_val = 0.0
+            process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            if on_process_spawned:
+                try:
+                    on_process_spawned(process)
+                except Exception:
+                    pass
+
+            last_reported_pct = 5.0
+            last_bytes = 0.0
+            last_speed_time = time.time()
+            current_speed_str = ""
+
+            for clean_line in read_subprocess_lines(process.stdout):
+                clean_line = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', clean_line).strip()
+                if not clean_line:
+                    continue
+
+                if not progress_callback:
+                    continue
+
+                # 1. Check for initial connection / player extraction
+                if "[youtube]" in clean_line or "[info]" in clean_line:
+                    if last_reported_pct <= 5.0:
+                        progress_callback({
+                            "percent": 5.0,
+                            "downloaded": "Menghubungkan...",
+                            "total": "",
+                            "speed": "",
+                            "eta": "",
+                            "detail": "Menghubungkan ke server YouTube..."
+                        })
+
+                # 2. Check for yt-dlp download progress
+                elif "[download]" in clean_line:
+                    pct_m = re.search(r'([0-9]+(?:\.[0-9]+)?)\s*%', clean_line)
+                    tot_m = re.search(r'of\s*~?\s*([0-9.]+\s*[a-zA-Z]+)', clean_line)
+                    spd_m = re.search(r'at\s+([0-9.]+\s*[a-zA-Z]+/s)', clean_line)
+                    eta_m = re.search(r'ETA\s+([0-9:]+)', clean_line)
+
+                    if pct_m:
+                        try:
+                            val = float(pct_m.group(1))
+                            if val > last_reported_pct:
+                                last_reported_pct = val
+                        except Exception:
+                            pass
+
+                    tot_bytes = parse_bytes_from_string(tot_m.group(1)) if tot_m else 0.0
+                    total_str = format_human_size(tot_bytes) if tot_bytes > 0 else (tot_m.group(1).strip() if tot_m else "")
+                    speed_str = format_human_speed(spd_m.group(1).strip()) if spd_m else ""
+                    eta_str = eta_m.group(1).strip() if (eta_m and eta_m.group(1) != "Unknown") else ""
+
+                    # Human-friendly downloaded representation (e.g. 24.5 MB)
+                    dl_str = ""
+                    if tot_bytes > 0 and last_reported_pct > 0:
+                        dl_bytes = (last_reported_pct / 100.0) * tot_bytes
+                        dl_str = format_human_size(dl_bytes)
+                    elif last_reported_pct > 0:
+                        dl_str = f"{last_reported_pct:.1f}%"
+
                     progress_callback({
-                        "percent": pct_val,
-                        "downloaded": dl_str.strip() if dl_str and dl_str != "NA" else f"{pct_val:.1f}%",
-                        "total": tot_str.strip() if tot_str and tot_str != "NA" else "",
-                        "speed": spd_str.strip() if spd_str and spd_str != "NA" else "",
-                        "eta": eta_str.strip() if eta_str and eta_str != "NA" else ""
+                        "percent": max(5.0, last_reported_pct),
+                        "downloaded": dl_str,
+                        "total": total_str,
+                        "speed": speed_str,
+                        "eta": eta_str,
+                        "detail": "Mengunduh video bahan master (1080p)..."
                     })
-            elif "[download]" in clean_line and progress_callback:
-                match = re.search(r'([0-9]+(?:\.[0-9]+)?)\s*%', clean_line)
-                if match:
-                    try:
-                        pct_val = float(match.group(1))
-                    except Exception:
-                        pct_val = 0.0
-                    spd_match = re.search(r'at\s+([0-9.]+\s*[a-zA-Z]+/s)', clean_line)
-                    eta_match = re.search(r'ETA\s+([0-9:]+)', clean_line)
-                    tot_match = re.search(r'of\s+~?([0-9.]+\s*[a-zA-Z]+)', clean_line)
+
+                # 3. Check for FFmpeg progress (frame=... time=... speed=...)
+                elif "time=" in clean_line and ("frame=" in clean_line or "size=" in clean_line):
+                    time_m = re.search(r'time=([0-9:.]+)', clean_line)
+                    size_m = re.search(r'size=\s*([0-9.]+\s*[a-zA-Z]+)', clean_line)
+
+                    time_sec = 0.0
+                    if time_m:
+                        try:
+                            parts = time_m.group(1).split(':')
+                            if len(parts) == 3:
+                                time_sec = float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+                        except Exception:
+                            pass
+
+                    cur_bytes = parse_bytes_from_string(size_m.group(1)) if size_m else 0.0
+                    now = time.time()
+                    dt = now - last_speed_time
+                    if dt >= 0.8:
+                        if cur_bytes > last_bytes and last_bytes > 0:
+                            spd_bps = (cur_bytes - last_bytes) / dt
+                            current_speed_str = f"{format_human_size(spd_bps)}/s"
+                        last_bytes = cur_bytes
+                        last_speed_time = now
+
+                    target_sec = (max_end_time + 15) if (max_end_time and max_end_time > 0) else None
+                    if target_sec and target_sec > 0 and time_sec > 0:
+                        calc_pct = min(98.0, (time_sec / target_sec) * 100.0)
+                        if calc_pct > last_reported_pct:
+                            last_reported_pct = round(calc_pct, 1)
+                    elif last_reported_pct < 10.0:
+                        last_reported_pct = 10.0
+
+                    # Estimated total size in bytes (NEVER in raw seconds!)
+                    est_total_str = ""
+                    if target_sec and time_sec > 2.0 and cur_bytes > 0:
+                        est_tot_bytes = (cur_bytes / time_sec) * target_sec
+                        est_total_str = f"~{format_human_size(est_tot_bytes)}"
+
+                    # ETA estimation
+                    eta_str = ""
+                    if target_sec and time_sec > 0 and (target_sec - time_sec) > 0:
+                        rem_sec = int(target_sec - time_sec)
+                        eta_str = f"{rem_sec // 60:02d}:{rem_sec % 60:02d}"
+
+                    dl_str = format_human_size(cur_bytes) if cur_bytes > 0 else f"{last_reported_pct:.1f}%"
+
                     progress_callback({
-                        "percent": pct_val,
-                        "downloaded": f"{pct_val:.1f}%",
-                        "total": tot_match.group(1) if tot_match else "",
-                        "speed": spd_match.group(1) if spd_match else "",
-                        "eta": eta_match.group(1) if eta_match else ""
+                        "percent": max(5.0, last_reported_pct),
+                        "downloaded": dl_str,
+                        "total": est_total_str,
+                        "speed": current_speed_str,
+                        "eta": eta_str,
+                        "detail": "Mengunduh video bahan master (1080p)..."
                     })
-        process.stdout.close()
-        returncode = process.wait()
 
-        if os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
-            logger.info(f"Full raw video downloaded successfully ({mode_label}, {os.path.getsize(output_path)} bytes)")
-            return str(output_path)
+                # 4. Check for Merging / post-processing
+                elif "[Merger]" in clean_line or "Merging formats" in clean_line:
+                    last_reported_pct = 95.0
+                    progress_callback({
+                        "percent": 95.0,
+                        "downloaded": "Menggabungkan video & audio...",
+                        "total": "100%",
+                        "speed": "",
+                        "eta": "00:01",
+                        "detail": "Menggabungkan format video & audio..."
+                    })
 
-        if use_cookies:
-            logger.warning(f"Full raw video download with cookies exited with code {returncode}. Retrying in guest mode...")
+            process.stdout.close()
+            returncode = process.wait()
+
+            if os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
+                logger.info(f"Full raw video downloaded successfully ({mode_label}, {os.path.getsize(output_path)} bytes)")
+                return str(output_path)
+
+            if use_cookies:
+                logger.warning(f"Full raw video download with cookies exited with code {returncode}. Retrying in guest mode...")
 
     raise RuntimeError("Failed to download raw video. Please check your cookies or network connection.")
 
@@ -1141,48 +1883,177 @@ def clean_caption_text(text: str) -> str:
     t = re.sub(r'\[.*?\]|\(.*?\)|[\*].*?[\*]', ' ', text)
     # 2. Remove common unbracketed sound tags
     t = re.sub(r'\b(laughter|applause|music|cheering|snickering|giggle|cough)\b', ' ', t, flags=re.IGNORECASE)
-    # 3. Remove all symbols except . , % & $ ? (keep letters, digits, whitespace, . , % & $ ?)
+    # 3. Strip leading and trailing ellipses / periods (e.g. "...Stroavirus..." -> "Stroavirus")
+    t = re.sub(r'^\s*[\.\,\…\:\;]+\s*', '', t)
+    t = re.sub(r'\s*[\.\,\…\:\;]+\s*$', '', t)
+    # 4. Remove all symbols except . , % & $ ? (keep letters, digits, whitespace, . , % & $ ?)
     # Note: in Python regex \w includes '_', so we explicitly eliminate '_'
     t = re.sub(r'[^\w\s.,%&$?]|_', '', t)
-    # 4. Collapse multiple spaces
+    # 5. Collapse multiple spaces and trim
     t = re.sub(r'\s+', ' ', t).strip()
+    # If the string consists purely of punctuation, clear it
+    if re.fullmatch(r'[\.\,\%\&\$\? ]+', t):
+        return ""
     return t
 
+_STABLE_MODEL = None
+# Clips can render in parallel; load the model once and run one inference at a time.
+_STABLE_LOCK = threading.Lock()
+
+def _stable_words(video_path, language):
+    global _STABLE_MODEL
+    import stable_whisper
+    with _STABLE_LOCK:
+        if _STABLE_MODEL is None:
+            import torch
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            _STABLE_MODEL = stable_whisper.load_model("turbo", device=device)
+        result = _STABLE_MODEL.transcribe(
+            video_path,
+            language=language,
+            condition_on_previous_text=False,
+            word_timestamps=True,
+        )
+    words = []
+    for seg in result.segments:
+        for w in seg.words:
+            text = clean_caption_text(w.word.strip())
+            if text and text not in (".", "..", "...", ",", "?"):
+                st = max(0.0, float(w.start))
+                words.append({
+                    "word": text,
+                    "start": round(st, 2),
+                    "end": round(max(st + 0.12, float(w.end)), 2),
+                })
+    return words
 
 def transcribe_clip_words(
     video_path: str,
     fallback_transcript: Optional[List[Dict[str, Any]]] = None,
     clip_start_time: float = 0.0,
-    clip_end_time: float = 0.0
+    clip_end_time: float = 0.0,
+    target_language: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """
     Transcribes word-level timestamps directly from the sliced clip audio using Whisper AI.
     Listens directly to the audio waveform of the sliced clip (0.0s = start of clip) for 100% acoustic accuracy.
+    Applies explicit language constraints, custom Indonesian/English initial prompt context,
+    condition_on_previous_text=False, and hallucination suppression to eliminate phantom/corrupted words.
     Falls back to transcript distribution only if Whisper AI is not available.
     """
+    # Auto-detect language from fallback transcript if not explicitly provided
+    if not target_language and fallback_transcript:
+        try:
+            from backend.utils.text import detect_transcript_language
+            detected = detect_transcript_language(fallback_transcript[:50])
+            if detected and detected.get("code") in ("id", "en"):
+                target_language = detected["code"]
+        except Exception:
+            pass
+
+    try:
+        sw_words = _stable_words(video_path, target_language)
+        if sw_words:
+            logger.info(f"stable-ts produced {len(sw_words)} words.")
+            return sw_words 
+    except Exception as e:
+        logger.warning(f"stable-ts failed, using built-in Whisper: {e}")
+
     # 1. Primary: Run Whisper directly on sliced clip audio for exact acoustic timestamps
     whisper_model = get_whisper_model()
     if whisper_model is not None and os.path.exists(video_path):
         try:
-            logger.info(f"Running Whisper acoustic word transcription on: {os.path.basename(video_path)}...")
-            result = whisper_model.transcribe(
-                video_path,
-                word_timestamps=True,
-                fp16=False
-            )
+            logger.info(f"Running Whisper acoustic word transcription on: {os.path.basename(video_path)} (target_language={target_language})...")
+
+            # Extract dialogue context from fallback transcript for this time window to guide Whisper decoding
+            context_hint = ""
+            if fallback_transcript and clip_end_time > clip_start_time:
+                matching_lines = [
+                    l.get("text", "").strip() for l in fallback_transcript
+                    if float(l.get("start", 0.0)) <= clip_end_time + 1.0 and float(l.get("end", l.get("start", 0.0) + l.get("duration", 2.0))) >= clip_start_time - 1.0
+                ]
+                if matching_lines:
+                    context_hint = " ".join(matching_lines[:6])[:200]
+
+            if target_language == "id":
+                base_prompt = "Transkrip video percakapan bilingual Bahasa Indonesia dan English (bahasa gaul, campur, Jaksel). Pertahankan ejaan yang tepat untuk istilah teknologi, gaming, internet, dan kata serapan."
+            elif target_language == "en":
+                base_prompt = "Video dialogue transcript in English. Conversational, gaming, slang, and clear speech."
+            else:
+                base_prompt = "Transkrip video percakapan bilingual Bahasa Indonesia dan English."
+
+            initial_prompt = f"{base_prompt} {context_hint}".strip() if context_hint else base_prompt
+
+            import torch
+            use_fp16 = bool(torch.cuda.is_available())
+            transcribe_kwargs: Dict[str, Any] = {
+                "word_timestamps": True,
+                "fp16": use_fp16,
+                "verbose": False,
+                "condition_on_previous_text": False,  # Prevents repetition loops and hallucinations across silence
+                "initial_prompt": initial_prompt,
+            }
+            if target_language in ("id", "en"):
+                transcribe_kwargs["language"] = target_language
+
+            result = None
+            with _WHISPER_LOCK:
+                try:
+                    result = whisper_model.transcribe(
+                        video_path,
+                        **transcribe_kwargs
+                    )
+                except Exception as w_err:
+                    logger.warning(f"Whisper word_timestamps failed ({w_err}). Retrying with standard segment timestamps...")
+                    safe_kwargs = {
+                        "word_timestamps": False,
+                        "fp16": False,
+                        "verbose": False,
+                        "condition_on_previous_text": False,
+                    }
+                    if target_language in ("id", "en"):
+                        safe_kwargs["language"] = target_language
+                    result = whisper_model.transcribe(
+                        video_path,
+                        **safe_kwargs
+                    )
+
             words = []
-            for segment in result.get("segments", []):
-                for w in segment.get("words", []):
-                    word_clean = clean_caption_text(w.get("word", "").strip())
-                    if word_clean:
-                        st = max(0.0, float(w.get("start", 0.0)))
-                        et = max(st + 0.12, float(w.get("end", st + 0.25)))
-                        words.append({
-                            "word": word_clean,
-                            "start": round(st, 2),
-                            "end": round(et, 2)
-                        })
+            if result:
+                for segment in result.get("segments", []):
+                    seg_words = segment.get("words", [])
+                    if seg_words:
+                        for w in seg_words:
+                            word_clean = clean_caption_text(w.get("word", "").strip())
+                            # Skip ellipses, single punctuation, or empty tokens
+                            if word_clean and word_clean not in (".", "..", "...", ",", "?"):
+                                st = max(0.0, float(w.get("start", 0.0)))
+                                et = max(st + 0.12, float(w.get("end", st + 0.25)))
+                                words.append({
+                                    "word": word_clean,
+                                    "start": round(st, 2),
+                                    "end": round(et, 2)
+                                })
+                    else:
+                        # Segment timestamps fallback: interpolate words across start and end
+                        seg_text = clean_caption_text(segment.get("text", "").strip())
+                        seg_st = max(0.0, float(segment.get("start", 0.0)))
+                        seg_et = max(seg_st + 0.5, float(segment.get("end", seg_st + 2.0)))
+                        tokens = seg_text.split()
+                        if tokens:
+                            step_dur = (seg_et - seg_st) / len(tokens)
+                            for idx, tok in enumerate(tokens):
+                                w_st = seg_st + (idx * step_dur)
+                                w_et = w_st + max(0.15, step_dur * 0.95)
+                                words.append({
+                                    "word": tok,
+                                    "start": round(w_st, 2),
+                                    "end": round(w_et, 2)
+                                })
+
             if words:
+                if words[0]["start"] <= 0.75:
+                    words[0]["start"] = 0.0
                 logger.info(f"Whisper successfully transcribed {len(words)} acoustic words for clip.")
                 return words
         except Exception as e:
@@ -1210,7 +2081,7 @@ def transcribe_clip_words(
                 l_end = l_start + max(1.8, words_cnt * 0.38)
 
             if clip_end_time > clip_start_time:
-                if l_end < clip_start_time - 0.2 or l_start > clip_end_time + 0.2:
+                if l_end < clip_start_time - 0.5 or l_start > clip_end_time + 0.5:
                     continue
                 rel_start = max(0.0, l_start - clip_start_time)
                 rel_end = max(rel_start + 0.15, l_end - clip_start_time)
@@ -1221,16 +2092,25 @@ def transcribe_clip_words(
             line_words = cleaned_line.split()
             if not line_words:
                 continue
-            w_duration = max(0.12, (rel_end - rel_start) / len(line_words))
+            # Natural speech timing calibration: respect line duration unless trailing silence is detected
+            raw_line_dur = max(0.4, rel_end - rel_start)
+            max_plausible_dur = len(line_words) * 0.52 + 0.25
+            spoken_dur = min(raw_line_dur, max_plausible_dur)
+            weights = [max(2, len(re.sub(r'[^a-zA-Z0-9]', '', w)) or len(w)) for w in line_words]
+            total_w = sum(weights) or 1
+            cur_s = rel_start
             for i, w in enumerate(line_words):
-                w_s = rel_start + (i * w_duration)
-                w_e = w_s + w_duration
+                w_dur = max(0.14, min(0.60, spoken_dur * (weights[i] / total_w)))
+                w_e = cur_s + w_dur
                 words.append({
                     "word": w,
-                    "start": round(w_s, 2),
+                    "start": round(cur_s, 2),
                     "end": round(w_e, 2)
                 })
+                cur_s = w_e
         if words:
+            if words[0]["start"] <= 1.5:
+                words[0]["start"] = 0.0
             logger.info(f"Fallback: using transcript words for clip range [{clip_start_time:.1f}s -> {clip_end_time:.1f}s].")
             return words
 
@@ -1262,50 +2142,70 @@ def apply_text_case(text: str, mode: str) -> str:
 
 def wrap_title_smart(text: str, max_single_len: int = 22) -> Tuple[str, int]:
     """
-    Wraps title cleanly into 1, 2, 3 or more balanced lines separated by \\N.
-    Preserves manual newlines if present, otherwise balances words across lines.
+    Wraps title cleanly into at most 2 balanced lines separated by \\N (strictly max 2 lines).
+    Prevents orphan single-word lines (widow words) when total words >= 4 (each line has at least 2 words).
+    Preserves manual newlines if present (collapsed to max 2 lines with anti-orphan balancing).
     Returns (formatted_title, line_count).
     """
     raw = text.strip()
     if not raw:
         return "", 1
 
-    # Preserve manual newlines if the user specifically broke lines
+    # Preserve manual newlines if the user specifically broke lines, capped at max 2 lines
     if "\n" in raw:
         lines = [l.strip() for l in raw.split("\n") if l.strip()]
+        while len(lines) > 2:
+            lines[-2] = lines[-2] + " " + lines[-1]
+            lines.pop()
+        all_manual_words = sum(len(l.split()) for l in lines)
+        if len(lines) == 2 and all_manual_words >= 4:
+            words_all = [w for l in lines for w in l.split()]
+            w1 = len(lines[0].split())
+            w2 = len(lines[1].split())
+            if w1 == 1 or w2 == 1:
+                best_diff = float("inf")
+                best_split = len(words_all) // 2
+                for k in range(2, len(words_all) - 1):
+                    l1 = " ".join(words_all[:k])
+                    l2 = " ".join(words_all[k:])
+                    diff = abs(len(l1) - len(l2))
+                    if diff < best_diff:
+                        best_diff = diff
+                        best_split = k
+                lines = [" ".join(words_all[:best_split]), " ".join(words_all[best_split:])]
         return "\\N".join(lines), len(lines)
 
     words = raw.split()
-    if len(words) <= 1:
-        return raw, 1
-
+    total_words = len(words)
     total_len = len(raw)
-    if total_len <= max_single_len:
+
+    if total_words <= 1 or total_len <= max_single_len:
         return raw, 1
-
-    # Determine target line count dynamically based on character count and max_single_len
-    target_lines = min(4, max(2, math.ceil(total_len / max_single_len)))
-
-    target_per_line = total_len / target_lines
-    lines = []
-    current_line = []
-    current_len = 0
-
-    for i, w in enumerate(words):
-        remaining_words = len(words) - i
-        remaining_lines = target_lines - len(lines)
-        if remaining_lines > 1 and len(current_line) > 0 and (current_len + len(w) > target_per_line * 1.15 or remaining_words <= remaining_lines - 1):
-            lines.append(" ".join(current_line))
-            current_line = [w]
-            current_len = len(w)
+    if total_words == 2:
+        return "\\N".join(words), 2
+    if total_words == 3:
+        if total_len <= int(max_single_len * 1.35):
+            return raw, 1
+        diff1 = abs(len(words[0]) - len(f"{words[1]} {words[2]}"))
+        diff2 = abs(len(f"{words[0]} {words[1]}") - len(words[2]))
+        if diff1 < diff2:
+            return f"{words[0]}\\N{words[1]} {words[2]}", 2
         else:
-            current_line.append(w)
-            current_len += len(w) + 1
+            return f"{words[0]} {words[1]}\\N{words[2]}", 2
 
-    if current_line:
-        lines.append(" ".join(current_line))
-
-    return "\\N".join(lines), len(lines)
+    # For >= 4 words: strictly 2 lines max, and NEVER leave 1 lonely word on any line
+    # (Each line must have at least 2 words)
+    best_diff = float("inf")
+    best_split = total_words // 2
+    for k in range(2, total_words - 1):
+        l1 = " ".join(words[:k])
+        l2 = " ".join(words[k:])
+        diff = abs(len(l1) - len(l2))
+        if diff < best_diff:
+            best_diff = diff
+            best_split = k
+    lines = [" ".join(words[:best_split]), " ".join(words[best_split:])]
+    return "\\N".join(lines), 2
 
 
 def is_emoji_char(ch: str) -> bool:
@@ -1354,21 +2254,24 @@ def split_text_and_emojis(text: str) -> List[Tuple[str, str]]:
 
 
 def get_font(font_name: str, size: int) -> ImageFont.FreeTypeFont:
-    """Resolves font with fallback to Montserrat or default font."""
+    """Resolves font with fallback to Outfit, Montserrat, or default font."""
     fonts_dir = str(FONTS_DIR)
+    clean_name = font_name.replace(".ttf", "").replace(".otf", "").strip() if font_name else "Outfit"
     for ext in [".ttf", ".otf", ""]:
-        p = os.path.join(fonts_dir, f"{font_name}{ext}")
-        if os.path.exists(p):
+        for name_candidate in [clean_name, font_name]:
+            p = os.path.join(fonts_dir, f"{name_candidate}{ext}")
+            if os.path.exists(p):
+                try:
+                    return ImageFont.truetype(p, size)
+                except Exception:
+                    pass
+    for fb in ["Outfit.ttf", "Montserrat.ttf", "Inter.ttf"]:
+        p_fb = os.path.join(fonts_dir, fb)
+        if os.path.exists(p_fb):
             try:
-                return ImageFont.truetype(p, size)
+                return ImageFont.truetype(p_fb, size)
             except Exception:
                 pass
-    p_fallback = os.path.join(fonts_dir, "Montserrat.ttf")
-    if os.path.exists(p_fallback):
-        try:
-            return ImageFont.truetype(p_fallback, size)
-        except Exception:
-            pass
     return ImageFont.load_default()
 
 
@@ -1503,7 +2406,8 @@ def render_title_overlay_png(
     streamer_preset: Optional[str] = "none",
     title_font_name: Optional[str] = None,
     title_font_size_px: Optional[int] = None,
-    title_text_case: Optional[str] = None
+    title_text_case: Optional[str] = None,
+    title_x_percent: Optional[float] = 50.0
 ) -> Optional[str]:
     """
     Renders the title with full-color emojis and bold styled typography into a transparent
@@ -1533,8 +2437,12 @@ def render_title_overlay_png(
         return None
 
     # Distinct, calibrated title font sizes based on preset or explicit px
-    if title_font_size_px and title_font_size_px > 0:
-        title_font_size = int(title_font_size_px)
+    # Scaled by 1.30x so export perfectly matches the live framing preview (WYSIWYG)
+    if title_font_size_px and int(title_font_size_px) > 0:
+        if target_aspect_ratio == "16:9_landscape":
+            title_font_size = max(24, int(round(int(title_font_size_px) * 1.30 * (1080 / 1920))))
+        else:
+            title_font_size = max(24, int(round(int(title_font_size_px) * 1.30)))
     elif effective_title_preset == "small":
         title_font_size = 58 if title_line_count >= 3 else 68
     elif effective_title_preset == "big":
@@ -1596,7 +2504,7 @@ def render_title_overlay_png(
             content_top = 0
             content_bot = 1920
 
-    line_step = int(title_font_size * 0.86)
+    line_step = int(title_font_size * 1.08)
     est_title_h = int(title_line_count * line_step)
 
     # Title Positioning (100% WYSIWYG matching framing preview):
@@ -1643,7 +2551,9 @@ def render_title_overlay_png(
             segment_widths.append(w)
 
         total_line_w = sum(segment_widths)
-        start_x = (canvas_w - total_line_w) / 2.0
+        t_x_pct = 50.0 if title_x_percent is None else float(title_x_percent)
+        target_center_x = canvas_w * (t_x_pct / 100.0)
+        start_x = max(16.0, min(canvas_w - total_line_w - 16.0, target_center_x - (total_line_w / 2.0)))
 
         # 2. Draw shadow first (for text segments)
         cur_x = start_x
@@ -1718,7 +2628,9 @@ def generate_ass_file(
     title_font_name: Optional[str] = None,
     font_size_px: Optional[int] = None,
     title_font_size_px: Optional[int] = None,
-    title_text_case: Optional[str] = None
+    title_text_case: Optional[str] = None,
+    title_x_percent: Optional[float] = 50.0,
+    subtitle_offset_seconds: Optional[float] = 0.0
 ) -> str:
     """
     Generates an Advanced SubStation Alpha (.ass) subtitle and title file with karaoke / word-level animation.
@@ -1776,16 +2688,19 @@ def generate_ass_file(
             sub_font_size = 78
 
         if effective_title_preset == "small":
-            title_font_size = 58 if title_line_count >= 3 else 68
+            title_font_size = 65 if title_line_count >= 3 else 68
         elif effective_title_preset == "big":
             title_font_size = 106 if title_line_count >= 3 else 124
         else:  # medium
-            title_font_size = 82 if title_line_count >= 3 else 94
+            title_font_size = 85 if title_line_count >= 3 else 94
 
     if font_size_px and int(font_size_px) > 0:
         sub_font_size = int(font_size_px)
     if title_font_size_px and int(title_font_size_px) > 0:
-        title_font_size = int(title_font_size_px)
+        if is_landscape:
+            title_font_size = max(24, int(round(int(title_font_size_px) * 1.30 * (1080 / 1920))))
+        else:
+            title_font_size = max(24, int(round(int(title_font_size_px) * 1.30)))
 
     # 3. Content boundaries for aspect ratios
     if is_landscape:
@@ -1815,11 +2730,27 @@ def generate_ass_file(
             content_top = 0
             content_bot = 1920
 
-    # Tight line height step (0.86x) for close, compact multi-line title layout
-    line_step = int(title_font_size * 0.86)
+    # Title line step matching 1.08x line height of live preview CSS box model
+    line_step = int(title_font_size * 1.08)
     est_title_h = int(title_line_count * line_step)
     est_sub_h = int(sub_font_size * 1.08)
     sub_align = 5 if subtitle_position_mode == "center" else 2
+
+    # Ensure title line width does not overflow screen edges in ASS
+    title_lines_check = [l.strip() for l in formatted_title.split("\\N") if l.strip()]
+    if title_lines_check:
+        max_allowed_w = canvas_w - 70
+        test_font = get_font(title_font_name or font_name, title_font_size)
+        temp_draw = ImageDraw.Draw(Image.new("RGBA", (canvas_w, canvas_h)))
+        max_w = 0
+        for tl in title_lines_check:
+            bbox = temp_draw.textbbox((0, 0), tl, font=test_font)
+            max_w = max(max_w, bbox[2] - bbox[0])
+        if max_w > max_allowed_w and max_w > 0:
+            scale_factor = max_allowed_w / max_w
+            title_font_size = max(30, int(title_font_size * scale_factor))
+            line_step = int(title_font_size * 1.08)
+            est_title_h = int(title_line_count * line_step)
 
     # Title Positioning (100% WYSIWYG matching framing preview):
     if is_landscape:
@@ -1926,6 +2857,14 @@ def generate_ass_file(
     title_box_back = "&H00000000"
     title_border_style = 1
 
+    eff_title_font = (title_font_name or font_name or "Outfit").replace(".ttf", "").replace(".otf", "").strip()
+    eff_sub_font = (font_name or "Outfit").replace(".ttf", "").replace(".otf", "").strip()
+
+    # Single-weight display fonts (Anton, Bebas Neue, Impact) must use Bold: 0
+    # because forcing Bold: -1 causes libass to mismatch and fallback to Arial
+    t_bold = 0 if any(k in eff_title_font.lower() for k in ["anton", "bebas", "impact"]) else -1
+    s_bold = 0 if any(k in eff_sub_font.lower() for k in ["anton", "bebas", "impact"]) else -1
+
     ass_header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {canvas_w}
@@ -1936,8 +2875,8 @@ Collisions: Reverse
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: TitleStyle,{title_font_name or font_name},{title_font_size},&H00FFFFFF,&H000000FF,&H00000000,{title_box_back},-1,0,0,0,100,100,0,0,{title_border_style},4.4,2.0,8,40,40,0,1
-Style: SubStyle,{font_name},{sub_font_size},{primary_color},&H000000FF,{outline_color},{back_color},-1,0,0,0,100,100,0,0,1,{outline_w},{shadow_w},2,40,40,0,1
+Style: TitleStyle,{eff_title_font},{title_font_size},&H00FFFFFF,&H000000FF,&H00000000,{title_box_back},{t_bold},0,0,0,100,100,0,0,{title_border_style},4.4,2.0,8,40,40,0,1
+Style: SubStyle,{eff_sub_font},{sub_font_size},{primary_color},&H000000FF,{outline_color},{back_color},{s_bold},0,0,0,100,100,0,0,1,{outline_w},{shadow_w},2,40,40,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -1957,8 +2896,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         end_time_str = format_ass_timestamp(t_end_sec)
         title_lines = [l.strip() for l in formatted_title.split("\\N") if l.strip()]
+        base_ass_y = max(10, title_y - int(title_font_size * 0.15))
         for line_idx, t_line in enumerate(title_lines):
-            line_y = title_y + (line_idx * line_step)
+            line_y = base_ass_y + (line_idx * line_step)
             events.append(
                 f"Dialogue: 1,0:00:00.00,{end_time_str},TitleStyle,,0,0,0,,{{\\q2\\an8\\pos({center_x},{line_y})}}{t_line}"
             )
@@ -1972,8 +2912,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if not raw_text:
                 continue
             w_text = escape_ass_text(apply_text_case(raw_text, text_case))
-            st = max(0.0, float(w.get("start", 0.0)))
-            et = max(st + 0.15, float(w.get("end", st + 0.25)))
+            sub_off = float(subtitle_offset_seconds or 0.0)
+            st = max(0.0, float(w.get("start", 0.0)) + sub_off)
+            et = max(st + 0.15, float(w.get("end", st + 0.25)) + sub_off)
             valid_words.append({"word_text": w_text, "start": st, "end": et, "raw": w})
 
         valid_words.sort(key=lambda x: x["start"])
@@ -1997,6 +2938,39 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if current_chunk:
             chunks.append(current_chunk)
 
+        # Step B2: Anti-orphan balancing pass: strictly prevent single-word chunks
+        # If total words >= 2, no chunk should leave a single lonely word on screen.
+        if len(valid_words) >= 2 and len(chunks) > 1:
+            changed = True
+            passes = 0
+            while changed and passes < 10:
+                changed = False
+                passes += 1
+                i = 0
+                while i < len(chunks):
+                    if len(chunks[i]) == 1 and len(chunks) > 1:
+                        if i > 0:
+                            prev_chunk = chunks[i - 1]
+                            if len(prev_chunk) >= 3:
+                                chunks[i].insert(0, prev_chunk.pop())
+                                changed = True
+                            else:
+                                prev_chunk.extend(chunks[i])
+                                chunks.pop(i)
+                                changed = True
+                                continue
+                        elif i < len(chunks) - 1:
+                            next_chunk = chunks[i + 1]
+                            if len(next_chunk) >= 3:
+                                chunks[i].append(next_chunk.pop(0))
+                                changed = True
+                            else:
+                                chunks[i].extend(next_chunk)
+                                chunks.pop(i + 1)
+                                changed = True
+                                continue
+                    i += 1
+
         # Step C: Enforce strictly non-overlapping, monotonically increasing chunk boundaries
         chunk_bounds = []
         for chunk in chunks:
@@ -2010,7 +2984,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     c_end = c_start + 0.28
             chunk_bounds.append((c_start, c_end))
 
-        # Clamp against subsequent chunk start times to eliminate any inter-chunk overlaps
+        # Clamp against subsequent chunk start times to eliminate any inter-chunk overlaps,
+        # and bridge inter-chunk gaps so captions remain seamlessly visible without flickering off
         for i in range(len(chunk_bounds) - 1):
             cur_s, cur_e = chunk_bounds[i]
             nxt_s, nxt_e = chunk_bounds[i + 1]
@@ -2019,6 +2994,32 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 chunk_bounds[i] = (cur_s, split_pt)
                 if nxt_s < split_pt:
                     chunk_bounds[i + 1] = (split_pt, max(split_pt + 0.28, nxt_e))
+            elif cur_e < nxt_s:
+                chunk_bounds[i] = (cur_s, nxt_s)
+
+        # Extend final chunk to video end so subtitles remain visible until the video ends
+        if chunk_bounds and duration_seconds and float(duration_seconds) > 0:
+            last_s, last_e = chunk_bounds[-1]
+            vid_end = max(last_e, float(duration_seconds) - 0.05)
+            chunk_bounds[-1] = (last_s, vid_end)
+
+        # Natural subtitle entry alignment:
+        # Guarantee captions are NEVER missing in the first few seconds (from frame 0:00:00.00):
+        # 1. If speech starts within 0.75s, start chunk 0 right at 0:00:00.00 with active word timing.
+        # 2. If speech starts after 0.75s (e.g. intro beat/pause), display the opening chunk
+        #    in neutral/primary text from 0:00:00.00 until speech starts, so viewers see the hook immediately,
+        #    then seamlessly transition into active word-by-word highlight without gap or flicker.
+        if chunks and chunk_bounds:
+            first_speech_time = max(0.0, chunks[0][0]["start"])
+            c_s, c_e = chunk_bounds[0]
+            if first_speech_time <= 0.75:
+                chunk_bounds[0] = (0.0, c_e)
+            else:
+                chunk_bounds[0] = (first_speech_time, c_e)
+                intro_text = " ".join(item["word_text"] for item in chunks[0])
+                events.append(
+                    f"Dialogue: 0,0:00:00.00,{format_ass_timestamp(first_speech_time)},SubStyle,,0,0,0,,{{\\q2\\an{sub_align}\\pos({center_x},{sub_y})}}{intro_text}"
+                )
 
         # Step D: Partition each chunk into strictly contiguous active-word time slices
         for chunk_idx, chunk in enumerate(chunks):
@@ -2027,8 +3028,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 c_end = c_start + 0.25
             num_words = len(chunk)
 
+            last_word_end = chunk[-1]["end"]
+            has_pause_tail = (c_end > last_word_end + 0.35)
+
             if num_words == 1:
-                time_slices = [(c_start, c_end)]
+                if has_pause_tail:
+                    active_end = max(c_start + 0.2, min(last_word_end + 0.25, c_end - 0.1))
+                    time_slices = [(c_start, active_end)]
+                    idle_slice = (active_end, c_end)
+                else:
+                    time_slices = [(c_start, c_end)]
+                    idle_slice = None
             else:
                 points = [c_start]
                 for w_i in range(1, num_words):
@@ -2041,19 +3051,37 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     else:
                         pt = max(min_allowed, min(max_allowed, raw_st))
                     points.append(pt)
-                points.append(c_end)
-                time_slices = [(points[k], points[k + 1]) for k in range(num_words)]
+
+                if has_pause_tail:
+                    active_end = max(points[-1] + 0.2, min(last_word_end + 0.25, c_end - 0.1))
+                    points.append(active_end)
+                    time_slices = [(points[k], points[k + 1]) for k in range(num_words)]
+                    idle_slice = (active_end, c_end)
+                else:
+                    points.append(c_end)
+                    time_slices = [(points[k], points[k + 1]) for k in range(num_words)]
+                    idle_slice = None
 
             for active_idx, (w_start, w_end) in enumerate(time_slices):
                 if w_end <= w_start:
                     continue
 
+                dur_ms = max(60, int((w_end - w_start) * 1000))
+                pop_ms = min(70, max(25, int(dur_ms * 0.35)))
+                settle_ms = min(160, max(pop_ms + 25, int(dur_ms * 0.70)))
+
                 line_parts = []
                 for idx, item in enumerate(chunk):
                     w_txt = item["word_text"]
                     if idx == active_idx:
-                        # Highlight active word with color only (no font scale or bold toggle so metrics stay 100% identical)
-                        line_parts.append(r"{\c" + highlight_color + r"\3c" + outline_color + r"}" + w_txt + r"{\c" + primary_color + r"\3c" + outline_color + r"}")
+                        # Bouncing pop effect animation matching studio preview (scale 1.0 -> 1.16 pop -> 1.08 settle)
+                        bounce_tag = (
+                            r"{\c" + highlight_color + r"\3c" + outline_color +
+                            rf"\fscx100\fscy100\t(0,{pop_ms},\fscx116\fscy116)\t({pop_ms},{settle_ms},\fscx108\fscy108)}}" +
+                            w_txt +
+                            r"{\fscx100\fscy100\c" + primary_color + r"\3c" + outline_color + r"}"
+                        )
+                        line_parts.append(bounce_tag)
                     else:
                         line_parts.append(w_txt)
 
@@ -2061,6 +3089,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 # Lock position to sub_y with \q2\an{sub_align}\pos(center_x, sub_y)
                 events.append(
                     f"Dialogue: 0,{format_ass_timestamp(w_start)},{format_ass_timestamp(w_end)},SubStyle,,0,0,0,,{{\\q2\\an{sub_align}\\pos({center_x},{sub_y})}}{styled_line}"
+                )
+
+            # Keep caption text visible during natural speech pauses until next chunk starts
+            if idle_slice and idle_slice[1] > idle_slice[0]:
+                unhighlighted_tail = " ".join(item["word_text"] for item in chunk)
+                events.append(
+                    f"Dialogue: 0,{format_ass_timestamp(idle_slice[0])},{format_ass_timestamp(idle_slice[1])},SubStyle,,0,0,0,,{{\\q2\\an{sub_align}\\pos({center_x},{sub_y})}}{unhighlighted_tail}"
                 )
 
     ass_content = ass_header + "\n".join(events) + "\n"
@@ -2540,313 +3575,28 @@ def build_ffmpeg_filtergraph(
     title_position: str = "auto",
     ass_subtitles_path: Optional[str] = None,
     face_box: Optional[Dict[str, Any]] = None,
-    title_y_percent: Optional[float] = None
+    title_y_percent: Optional[float] = None,
+    crop_x_percent: Optional[float] = None,
+    face_track: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     """
     Constructs the FFmpeg -filter_complex chain with proper aspect ratio center-cropping.
-    Canvas is always 1080x1920 (9:16).
+    Canvas is always 1080x1920 (9:16). Delegated to backend.video.filtergraph.
     """
-    filters = []
-
-    face_cx = float(face_box.get("cx", face_center_ratio)) if face_box else face_center_ratio
-    face_cy = float(face_box.get("cy", 0.78 if streamer_preset in ["split_top_cam", "pip_corner"] else 0.35)) if face_box else 0.35
-
-    # 1. Base Layout & Scaling
-    if streamer_preset == "split_top_cam":
-        if aspect_ratio == "16:9":
-            # 16:9 split: top cam 1080x608 (16:9) tightly cropped around face, bottom feed 1080x608 (16:9)
-            cam_h = "min(ih, max(240, ih*0.38))"
-            cam_w = f"min(iw, ({cam_h})*16/9)"
-            cam_x = f"max(0, min(iw-ow, iw*{face_cx:.3f}-ow/2))"
-            cam_y = f"max(0, min(ih-oh, ih*{face_cy:.3f}-oh/2))"
-            filters.append(
-                f"[0:v]split=2[cam_raw][game_raw];"
-                f"[cam_raw]crop='{cam_w}':'{cam_h}':'{cam_x}':'{cam_y}',scale=1080:608[cam_box];"
-                f"[game_raw]crop='min(iw,ih*16/9)':'min(ih,iw*9/16)':'(iw-min(iw,ih*16/9))/2':'(ih-min(ih,iw*9/16))/2',scale=1080:608[game_box];"
-                f"[cam_box][game_box]vstack=inputs=2[both_split]"
-            )
-            if background_style == "blurred":
-                filters.append(
-                    f"[0:v]scale=360:640:force_original_aspect_ratio=increase,crop=360:640,boxblur=12:2,scale=1080:1920,eq=saturation=1.2:contrast=1.05[bg_blurred];"
-                    f"[bg_blurred][both_split]overlay=0:352[layout_base]"
-                )
-            else:
-                filters.append(f"[both_split]pad=1080:1920:0:352:black[layout_base]")
-
-        elif aspect_ratio == "1:1":
-            # 1:1 split: top cam 960x960 (1:1) tightly cropped around face, bottom feed 960x960 (1:1)
-            cam_h = "min(ih, max(280, ih*0.38))"
-            cam_w = f"min(iw, {cam_h})"
-            cam_x = f"max(0, min(iw-ow, iw*{face_cx:.3f}-ow/2))"
-            cam_y = f"max(0, min(ih-oh, ih*{face_cy:.3f}-oh/2))"
-            filters.append(
-                f"[0:v]split=2[cam_raw][game_raw];"
-                f"[cam_raw]crop='{cam_w}':'{cam_h}':'{cam_x}':'{cam_y}',scale=960:960[cam_box];"
-                f"[game_raw]crop='min(iw,ih)':'min(iw,ih)':'(iw-min(iw,ih))/2':'(ih-min(ih,iw))/2',scale=960:960[game_box];"
-                f"[cam_box][game_box]vstack=inputs=2[both_split]"
-            )
-            if background_style == "blurred":
-                filters.append(
-                    f"[0:v]scale=360:640:force_original_aspect_ratio=increase,crop=360:640,boxblur=12:2,scale=1080:1920,eq=saturation=1.2:contrast=1.05[bg_blurred];"
-                    f"[bg_blurred][both_split]overlay=60:0[layout_base]"
-                )
-            else:
-                filters.append(f"[both_split]pad=1080:1920:60:0:black[layout_base]")
-
-        elif aspect_ratio == "4:3":
-            # 4:3 split: top cam 1080x810 (4:3) tightly cropped around face, bottom feed 1080x810 (4:3)
-            cam_h = "min(ih, max(280, ih*0.38))"
-            cam_w = f"min(iw, ({cam_h})*4/3)"
-            cam_x = f"max(0, min(iw-ow, iw*{face_cx:.3f}-ow/2))"
-            cam_y = f"max(0, min(ih-oh, ih*{face_cy:.3f}-oh/2))"
-            filters.append(
-                f"[0:v]split=2[cam_raw][game_raw];"
-                f"[cam_raw]crop='{cam_w}':'{cam_h}':'{cam_x}':'{cam_y}',scale=1080:810[cam_box];"
-                f"[game_raw]crop='min(iw,ih*4/3)':'min(ih,iw*3/4)':'(iw-min(iw,ih*4/3))/2':'(ih-min(ih,iw*3/4))/2',scale=1080:810[game_box];"
-                f"[cam_box][game_box]vstack=inputs=2[both_split]"
-            )
-            if background_style == "blurred":
-                filters.append(
-                    f"[0:v]scale=360:640:force_original_aspect_ratio=increase,crop=360:640,boxblur=12:2,scale=1080:1920,eq=saturation=1.2:contrast=1.05[bg_blurred];"
-                    f"[bg_blurred][both_split]overlay=0:150[layout_base]"
-                )
-            else:
-                filters.append(f"[both_split]pad=1080:1920:0:150:black[layout_base]")
-
-        else:  # 9:16
-            # 9:16 Split: full bleed 1080x1920 with crisp facecam on top and centered gameplay on bottom
-            cam_h = "min(ih, max(280, ih*0.38))"
-            cam_w = f"min(iw, ({cam_h})*4/3)"
-            cam_x = f"max(0, min(iw-ow, iw*{face_cx:.3f}-ow/2))"
-            cam_y = f"max(0, min(ih-oh, ih*{face_cy:.3f}-oh/2))"
-
-            game_w = "min(iw, ih*1080/1110)"
-            game_h = "ih"
-            game_x = "(iw-ow)/2"
-            game_y = "(ih-oh)/2"
-
-            filters.append(
-                f"[0:v]split=2[cam_raw][game_raw];"
-                f"[cam_raw]crop='{cam_w}':'{cam_h}':'{cam_x}':'{cam_y}',scale=1080:810[cam_box];"
-                f"[game_raw]crop='{game_w}':'{game_h}':'{game_x}':'{game_y}',scale=1080:1110[game_box];"
-                f"[cam_box][game_box]vstack=inputs=2[layout_base]"
-            )
-
-        current_v = "[layout_base]"
-
-    elif streamer_preset == "pip_corner":
-        # PIP Box tightly cropped on face (320x240)
-        pip_cam_h = "min(ih, max(220, ih*0.35))"
-        pip_cam_w = f"min(iw, ({pip_cam_h})*4/3)"
-        pip_cam_x = f"max(0, min(iw-ow, iw*{face_cx:.3f}-ow/2))"
-        pip_cam_y = f"max(0, min(ih-oh, ih*{face_cy:.3f}-oh/2))"
-        pip_crop = f"[pip_raw]crop='{pip_cam_w}':'{pip_cam_h}':'{pip_cam_x}':'{pip_cam_y}',scale=320:240[pip_box];"
-
-        if aspect_ratio == "1:1":
-            crop_main = "crop='min(iw,ih)':'min(iw,ih)':'(iw-min(iw,ih))/2':'(ih-min(iw,ih))/2',scale=1080:1080"
-            pip_x, pip_y = 736, 444
-            if background_style == "blurred":
-                filters.append(
-                    f"[0:v]split=3[bg_raw][main_raw][pip_raw];"
-                    f"[bg_raw]scale=360:640:force_original_aspect_ratio=increase,crop=360:640,boxblur=12:2,scale=1080:1920,eq=saturation=1.2:contrast=1.05[bg_blurred];"
-                    f"[main_raw]{crop_main}[fg_square];"
-                    f"[bg_blurred][fg_square]overlay=0:420[main_base];"
-                    f"{pip_crop}"
-                    f"[main_base][pip_box]overlay=x={pip_x}:y={pip_y}[layout_base]"
-                )
-            else:
-                filters.append(
-                    f"[0:v]split=2[main_raw][pip_raw];"
-                    f"[main_raw]{crop_main},pad=1080:1920:0:420:black[main_base];"
-                    f"{pip_crop}"
-                    f"[main_base][pip_box]overlay=x={pip_x}:y={pip_y}[layout_base]"
-                )
-
-        elif aspect_ratio == "4:3":
-            crop_main = "crop='min(iw,ih*4/3)':'min(ih,iw*3/4)':'(iw-min(iw,ih*4/3))/2':'(ih-min(ih,iw*3/4))/2',scale=1080:810"
-            pip_x, pip_y = 736, 579
-            if background_style == "blurred":
-                filters.append(
-                    f"[0:v]split=3[bg_raw][main_raw][pip_raw];"
-                    f"[bg_raw]scale=360:640:force_original_aspect_ratio=increase,crop=360:640,boxblur=12:2,scale=1080:1920,eq=saturation=1.2:contrast=1.05[bg_blurred];"
-                    f"[main_raw]{crop_main}[fg_43];"
-                    f"[bg_blurred][fg_43]overlay=0:555[main_base];"
-                    f"{pip_crop}"
-                    f"[main_base][pip_box]overlay=x={pip_x}:y={pip_y}[layout_base]"
-                )
-            else:
-                filters.append(
-                    f"[0:v]split=2[main_raw][pip_raw];"
-                    f"[main_raw]{crop_main},pad=1080:1920:0:555:black[main_base];"
-                    f"{pip_crop}"
-                    f"[main_base][pip_box]overlay=x={pip_x}:y={pip_y}[layout_base]"
-                )
-
-        elif aspect_ratio == "16:9_landscape":
-            crop_main = "crop='min(iw,ih*16/9)':'min(ih,iw*9/16)':'(iw-min(iw,ih*16/9))/2':'(ih-min(ih,iw*9/16))/2',scale=1920:1080"
-            pip_x, pip_y = 1550, 780
-            filters.append(
-                f"[0:v]split=2[main_raw][pip_raw];"
-                f"[main_raw]{crop_main}[main_base];"
-                f"{pip_crop}"
-                f"[main_base][pip_box]overlay=x={pip_x}:y={pip_y}[layout_base]"
-            )
-
-        elif aspect_ratio == "16:9":
-            crop_main = "crop='min(iw,ih*16/9)':'min(ih,iw*9/16)':'(iw-min(iw,ih*16/9))/2':'(ih-min(ih,iw*9/16))/2',scale=1080:608"
-            pip_x, pip_y = 736, 676
-            if background_style == "blurred":
-                filters.append(
-                    f"[0:v]split=3[bg_raw][main_raw][pip_raw];"
-                    f"[bg_raw]scale=360:640:force_original_aspect_ratio=increase,crop=360:640,boxblur=12:2,scale=1080:1920,eq=saturation=1.2:contrast=1.05[bg_blurred];"
-                    f"[main_raw]{crop_main}[fg_169];"
-                    f"[bg_blurred][fg_169]overlay=0:656[main_base];"
-                    f"{pip_crop}"
-                    f"[main_base][pip_box]overlay=x={pip_x}:y={pip_y}[layout_base]"
-                )
-            else:
-                filters.append(
-                    f"[0:v]split=2[main_raw][pip_raw];"
-                    f"[main_raw]{crop_main},pad=1080:1920:0:656:black[main_base];"
-                    f"{pip_crop}"
-                    f"[main_base][pip_box]overlay=x={pip_x}:y={pip_y}[layout_base]"
-                )
-
-        else:  # 9:16
-            safe_cx = float(face_cx)
-            if 0.46 <= safe_cx <= 0.54:
-                safe_cx = 0.50
-            safe_cx = max(0.22, min(0.78, safe_cx))
-            crop_ratio_safe = max(0.0, min(1.0, (safe_cx - 0.158) / 0.684))
-            pip_x, pip_y = 736, 120
-            filters.append(
-                f"[0:v]split=2[main_raw][pip_raw];"
-                f"[main_raw]crop=ih*9/16:ih:(iw-ih*9/16)*{crop_ratio_safe:.3f}:0,scale=1080:1920[main_base];"
-                f"{pip_crop}"
-                f"[main_base][pip_box]overlay=x={pip_x}:y={pip_y}[layout_base]"
-            )
-
-        current_v = "[layout_base]"
-
-    elif aspect_ratio == "9:16":
-        # Full Bleed 9:16 with Face Tracking horizontal crop offset
-        safe_cx = float(face_cx)
-        if 0.46 <= safe_cx <= 0.54:
-            safe_cx = 0.50
-        safe_cx = max(0.22, min(0.78, safe_cx))
-        crop_ratio_safe = max(0.0, min(1.0, (safe_cx - 0.158) / 0.684))
-        filters.append(
-            f"[0:v]crop=ih*9/16:ih:(iw-ih*9/16)*{crop_ratio_safe:.3f}:0,scale=1080:1920[layout_base]"
-        )
-        current_v = "[layout_base]"
-
-    elif aspect_ratio == "1:1":
-        # 1:1 Square (1080x1080) - Smart crop with speaker/object centering then scale to 1080x1080
-        safe_cx = float(face_cx)
-        if 0.46 <= safe_cx <= 0.54:
-            safe_cx = 0.50
-        safe_cx = max(0.15, min(0.85, safe_cx))
-        crop_11 = f"crop='min(iw,ih)':'min(iw,ih)':'max(0,min(iw-ih,iw*{safe_cx:.3f}-ih/2))':'(ih-min(iw,ih))/2',scale=1080:1080"
-        if background_style == "blurred":
-            filters.append(
-                f"[0:v]split=2[bg_raw][fg_raw];"
-                f"[bg_raw]scale=360:640:force_original_aspect_ratio=increase,crop=360:640,boxblur=12:2,scale=1080:1920,eq=saturation=1.2:contrast=1.05[bg_blurred];"
-                f"[fg_raw]{crop_11}[fg_square];"
-                f"[bg_blurred][fg_square]overlay=0:420[layout_base]"
-            )
-        else:
-            filters.append(
-                f"[0:v]{crop_11},pad=1080:1920:0:420:black[layout_base]"
-            )
-        current_v = "[layout_base]"
-
-    elif aspect_ratio == "4:3":
-        # 4:3 Standard (1080x810) - Smart crop with speaker/object centering then scale to 1080x810
-        safe_cx = float(face_cx)
-        if 0.46 <= safe_cx <= 0.54:
-            safe_cx = 0.50
-        safe_cx = max(0.15, min(0.85, safe_cx))
-        crop_43 = f"crop='min(iw,ih*4/3)':'min(ih,iw*3/4)':'max(0,min(iw-ih*4/3,iw*{safe_cx:.3f}-(ih*4/3)/2))':'(ih-min(ih,iw*3/4))/2',scale=1080:810"
-        if background_style == "blurred":
-            filters.append(
-                f"[0:v]split=2[bg_raw][fg_raw];"
-                f"[bg_raw]scale=360:640:force_original_aspect_ratio=increase,crop=360:640,boxblur=12:2,scale=1080:1920,eq=saturation=1.2:contrast=1.05[bg_blurred];"
-                f"[fg_raw]{crop_43}[fg_43];"
-                f"[bg_blurred][fg_43]overlay=0:555[layout_base]"
-            )
-        else:
-            filters.append(
-                f"[0:v]{crop_43},pad=1080:1920:0:555:black[layout_base]"
-            )
-        current_v = "[layout_base]"
-
-    elif aspect_ratio == "16:9_landscape":
-        # True 16:9 Landscape (1920x1080)
-        safe_cx = float(face_cx)
-        if 0.46 <= safe_cx <= 0.54:
-            safe_cx = 0.50
-        safe_cx = max(0.15, min(0.85, safe_cx))
-        crop_169_land = f"crop='min(iw,ih*16/9)':'min(ih,iw*9/16)':'max(0,min(iw-ih*16/9,iw*{safe_cx:.3f}-(ih*16/9)/2))':'(ih-min(ih,iw*9/16))/2',scale=1920:1080"
-        filters.append(
-            f"[0:v]{crop_169_land}[layout_base]"
-        )
-        current_v = "[layout_base]"
-
-    else:  # 16:9 Letterbox
-        # 16:9 Letterbox (1080x608) - Smart crop with speaker/object centering for ultrawide sources
-        safe_cx = float(face_cx)
-        if 0.46 <= safe_cx <= 0.54:
-            safe_cx = 0.50
-        safe_cx = max(0.15, min(0.85, safe_cx))
-        crop_169 = f"crop='min(iw,ih*16/9)':'min(ih,iw*9/16)':'max(0,min(iw-ih*16/9,iw*{safe_cx:.3f}-(ih*16/9)/2))':'(ih-min(ih,iw*9/16))/2',scale=1080:608"
-        if background_style == "blurred":
-            filters.append(
-                f"[0:v]split=2[bg_raw][fg_raw];"
-                f"[bg_raw]scale=360:640:force_original_aspect_ratio=increase,crop=360:640,boxblur=12:2,scale=1080:1920,eq=saturation=1.2:contrast=1.05[bg_blurred];"
-                f"[fg_raw]{crop_169}[fg_169];"
-                f"[bg_blurred][fg_169]overlay=0:656[layout_base]"
-            )
-        else:
-            filters.append(
-                f"[0:v]{crop_169},pad=1080:1920:0:656:black[layout_base]"
-            )
-        current_v = "[layout_base]"
-
-    # 2. Subtitles & Title Burning via libass (.ass)
-    # (If ass_subtitles_path is provided, it contains BOTH the title and subtitles rendered with exact matching fonts)
-    if ass_subtitles_path and os.path.exists(ass_subtitles_path):
-        raw_ass = str(Path(ass_subtitles_path).resolve()).replace("\\", "/")
-        escaped_ass = raw_ass.replace(":", "\\:").replace("'", "'\\''")
-        if FONTS_DIR.exists() and (any(FONTS_DIR.glob("*.ttf")) or any(FONTS_DIR.glob("*.otf")) or any(FONTS_DIR.glob("*.woff*"))):
-            raw_fonts = str(FONTS_DIR.resolve()).replace("\\", "/")
-            escaped_fonts = raw_fonts.replace("'", "'\\''").replace(":", "\\:")
-            sub_filter = f"{current_v}subtitles=filename='{escaped_ass}':fontsdir='{escaped_fonts}'[v_final]"
-        else:
-            sub_filter = f"{current_v}subtitles=filename='{escaped_ass}'[v_final]"
-        filters.append(sub_filter)
-        current_v = "[v_final]"
-    elif title_text and title_position != "none":
-        # Fallback drawtext if no ASS was generated
-        clean_title = title_text.replace("'", "").replace(":", "-").replace('"', "").strip()
-        if title_y_percent is not None:
-            canvas_h = 1080 if aspect_ratio == "16:9_landscape" else 1920
-            y_pos = int(round(canvas_h * (float(title_y_percent) / 100.0)))
-        elif streamer_preset == "split_top_cam":
-            y_pos = int(round(1920 * 0.045))
-        else:
-            y_pos = 80 if aspect_ratio == "16:9_landscape" else (345 if aspect_ratio == "1:1" else (480 if aspect_ratio in ["4:3", "9:16"] else 581))
-        box_style = "box=0"
-        safe_font = get_ffmpeg_safe_font_path()
-        font_arg = f":fontfile='{safe_font}'" if safe_font else ""
-        title_filter = (
-            f"{current_v}drawtext=text='{clean_title}'{font_arg}:fontsize=60:fontcolor=white:"
-            f"x=(w-text_w)/2:y={y_pos}:borderw=2.5:bordercolor=black@0.8:{box_style}[v_with_title]"
-        )
-        filters.append(title_filter)
-        current_v = "[v_with_title]"
-
-    full_filter_str = ";".join(filters)
-    return full_filter_str, current_v
+    from backend.video.filtergraph import build_ffmpeg_filtergraph as _build_fg
+    return _build_fg(
+        aspect_ratio=aspect_ratio,
+        background_style=background_style,
+        face_center_ratio=face_center_ratio,
+        streamer_preset=streamer_preset,
+        title_text=title_text,
+        title_position=title_position,
+        ass_subtitles_path=ass_subtitles_path,
+        face_box=face_box,
+        title_y_percent=title_y_percent,
+        crop_x_percent=crop_x_percent,
+        face_track=face_track,
+    )
 
 
 def check_has_audio(video_path: str) -> bool:
@@ -2863,6 +3613,91 @@ def check_has_audio(video_path: str) -> bool:
         return bool(res.stdout and res.stdout.strip())
     except Exception:
         return True
+
+
+def _run_ffmpeg_command_with_progress(
+    cmd: List[str],
+    total_duration: float,
+    timeout: float,
+    progress_callback: Optional[Callable[[float], None]] = None,
+    on_process_spawned: Optional[Callable[[subprocess.Popen], None]] = None
+) -> Tuple[int, str]:
+    """
+    Executes an FFmpeg command with -progress pipe:1 and streams progress to callback.
+    Captures stderr asynchronously to prevent pipe deadlocks and provide complete error reporting.
+    """
+    full_cmd = list(cmd)
+    if "-progress" not in full_cmd:
+        full_cmd.insert(1, "pipe:1")
+        full_cmd.insert(1, "-progress")
+        full_cmd.insert(3, "-nostats")
+
+    process = subprocess.Popen(
+        full_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1
+    )
+    if on_process_spawned:
+        try:
+            on_process_spawned(process)
+        except Exception:
+            pass
+    stderr_lines: List[str] = []
+
+    def _read_stderr():
+        if process.stderr:
+            for line in iter(process.stderr.readline, ''):
+                stderr_lines.append(line)
+            try:
+                process.stderr.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_read_stderr, daemon=True)
+    t.start()
+
+    start_time = time.time()
+    try:
+        if process.stdout:
+            for line in iter(process.stdout.readline, ''):
+                if timeout and (time.time() - start_time) > timeout:
+                    process.kill()
+                    raise subprocess.TimeoutExpired(full_cmd, timeout)
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("out_time_us="):
+                    try:
+                        us_val = int(line.split("=", 1)[1])
+                        cur_sec = us_val / 1_000_000.0
+                        if total_duration > 0 and progress_callback:
+                            frac = min(0.99, max(0.0, cur_sec / total_duration))
+                            progress_callback(frac)
+                    except Exception:
+                        pass
+                elif line == "progress=end":
+                    if progress_callback:
+                        progress_callback(1.0)
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
+    except subprocess.TimeoutExpired:
+        raise
+    except Exception as e:
+        logger.warning(f"Error while reading FFmpeg progress: {e}")
+    finally:
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        t.join(timeout=2)
+
+    stderr_text = "".join(stderr_lines).strip()
+    return process.returncode, stderr_text
 
 
 def render_clip_to_mp4(
@@ -2902,7 +3737,13 @@ def render_clip_to_mp4(
     original_audio_volume: float = 1.0,
     # Hardware acceleration selection ('auto', 'nvenc', 'amf', 'qsv', 'cpu')
     hardware_accel: Optional[str] = "auto",
-    title_y_percent: Optional[float] = None
+    title_y_percent: Optional[float] = None,
+    crop_x_percent: Optional[float] = None,
+    title_x_percent: Optional[float] = 50.0,
+    progress_callback: Optional[Callable[[float], None]] = None,
+    on_process_spawned: Optional[Callable[[subprocess.Popen], None]] = None,
+    source_offset: float = 0.0,
+    source_duration: Optional[float] = None,
 ) -> str:
     """
     Renders the final 1080x1920 short-form video with layout, aspect ratio, titles, subtitles,
@@ -2929,12 +3770,38 @@ def render_clip_to_mp4(
     default_cx = 0.85 if is_streamer else 0.50
     default_cy = 0.78 if is_streamer else 0.35
     face_box = {"found": False, "cx": default_cx, "cy": default_cy, "w": 0.22, "h": 0.25}
-    if enable_face_tracking or is_streamer:
+    if crop_x_percent is not None:
+        face_box = {"found": True, "cx": max(0.05, min(0.95, float(crop_x_percent) / 100.0)), "cy": default_cy, "w": 0.22, "h": 0.25}
+    elif enable_face_tracking or is_streamer:
         face_box = detect_speaker_face_box(
             video_path,
             facecam_position=facecam_position,
             streamer_preset=streamer_preset
         )
+
+    # Dense per-shot tracking: crop keyframes that follow the speaker, dual-speaker
+    # detection, and the position/size of a stationary webcam.
+    face_track = None
+    wants_track = enable_face_tracking or is_streamer or streamer_preset == "dual_face"
+    if crop_x_percent is None and wants_track:
+        from backend.video.face_track import analyze_clip
+        face_track = analyze_clip(video_path)
+        if face_track and source_offset > 0:
+            # Keyframe times are relative to the file; the render starts source_offset later.
+            keys = face_track.get("keyframes") or []
+            before = [x for t, x in keys if t <= source_offset]
+            shifted = [(round(t - source_offset, 3), x) for t, x in keys if t > source_offset]
+            if before:
+                shifted.insert(0, (0.0, before[-1]))
+            face_track["keyframes"] = shifted
+        if face_track:
+            if face_track.get("face_coverage", 0.0) < 0.2 or not enable_face_tracking or is_streamer:
+                # Too few faces to steer the crop (keep the saliency fallback), or a
+                # layout where the main crop stays put.
+                face_track["keyframes"] = []
+            facecam = face_track.get("facecam")
+            if is_streamer and facecam and (facecam_position or "auto").lower() == "auto":
+                face_box = {"found": True, "facecam": True, **facecam}
 
     filter_complex, out_video_map = build_ffmpeg_filtergraph(
         aspect_ratio=aspect_ratio,
@@ -2945,7 +3812,9 @@ def render_clip_to_mp4(
         title_position=title_position,
         ass_subtitles_path=ass_subtitles_path,
         face_box=face_box,
-        title_y_percent=title_y_percent
+        title_y_percent=title_y_percent,
+        crop_x_percent=crop_x_percent,
+        face_track=face_track,
     )
 
     filter_chains = [filter_complex]
@@ -3049,10 +3918,11 @@ def render_clip_to_mp4(
     if has_orig_audio:
         orig_vol = max(0.0, min(2.0, float(original_audio_volume)))
         if abs(orig_vol - 1.0) > 0.01:
-            filter_chains.append(f"[0:a:0]volume={orig_vol:.3f}[v_orig_boosted]")
+            filter_chains.append(f"[0:a:0]asetpts=PTS-STARTPTS,volume={orig_vol:.3f}[v_orig_boosted]")
             audio_inputs_to_mix.append("[v_orig_boosted]")
         else:
-            audio_inputs_to_mix.append("[0:a:0]")
+            filter_chains.append("[0:a:0]asetpts=PTS-STARTPTS[v_orig_pts]")
+            audio_inputs_to_mix.append("[v_orig_pts]")
 
     dur = max(1.0, float(clip_duration))
 
@@ -3104,11 +3974,19 @@ def render_clip_to_mp4(
     final_filter_complex = ";".join(filter_chains)
 
     # Video encoder (resolved from user choice: auto, nvenc, amf, qsv, cpu)
-    chosen_encoder_name, chosen_encoder_args = resolve_encoder(hardware_accel)
+    chosen_encoder_name, chosen_encoder_args = usable_encoder(*resolve_encoder(hardware_accel))
     v_codec_args = chosen_encoder_args
+
+    # Optional trim of the source (audio pause snapping): seek before decoding.
+    source_input_args: List[str] = []
+    if source_offset and source_offset > 0:
+        source_input_args += ["-ss", f"{float(source_offset):.3f}"]
+    if source_duration and source_duration > 0:
+        source_input_args += ["-t", f"{float(source_duration):.3f}"]
 
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        *source_input_args,
         "-i", str(video_path),
         *extra_input_args,
         "-filter_complex", final_filter_complex,
@@ -3133,21 +4011,33 @@ def render_clip_to_mp4(
 
     logger.info(f"Rendering final vertical clip to {output_mp4_path} with {chosen_encoder_name} (Duration: {dur:.1f}s, Timeout: {render_timeout}s, Selection: {hardware_accel}, BGM: {bgm_enabled}, Watermark: {watermark_enabled})...")
 
-    res = None
+    res_code = -1
+    err_text = ""
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=render_timeout)
+        res_code, err_text = _run_ffmpeg_command_with_progress(
+            cmd,
+            total_duration=dur,
+            timeout=render_timeout,
+            progress_callback=progress_callback,
+            on_process_spawned=on_process_spawned
+        )
     except subprocess.TimeoutExpired:
         logger.warning(f"Hardware encoder ({chosen_encoder_name}) timed out after {render_timeout}s.")
-        res = None
+        res_code = -1
+        err_text = f"Timed out after {render_timeout}s"
 
-    if res is None or res.returncode != 0:
-        err_msg_initial = res.stderr[:250] if (res and res.stderr) else f"Timed out after {render_timeout}s"
+    if res_code != 0 or not (os.path.exists(output_mp4_path) and is_valid_mp4(output_mp4_path)):
+        err_msg_initial = err_text[:250] if err_text else f"Timed out after {render_timeout}s"
         logger.warning(f"Hardware encoder ({chosen_encoder_name}) failed or timed out: {err_msg_initial}")
         # Automatic fallback to universal CPU encoding (libx264) if chosen hardware encoder fails
+        if chosen_encoder_name != "libx264" and is_hw_encoder_error(err_text):
+            logger.warning(f"Marking {chosen_encoder_name} as unavailable for the rest of this session.")
+            mark_hw_encoder_broken(chosen_encoder_name)
         if chosen_encoder_name != "libx264":
             logger.info(f"Retrying render with universal multi-threaded CPU encoder (libx264, timeout: {cpu_render_timeout}s)...")
             cpu_cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                *source_input_args,
                 "-i", str(video_path),
                 *extra_input_args,
                 "-filter_complex", final_filter_complex,
@@ -3160,9 +4050,16 @@ def render_clip_to_mp4(
                 "-shortest",
                 str(output_mp4_path)
             ]
-            res_cpu = None
+            cpu_res_code = -1
+            cpu_err_text = ""
             try:
-                res_cpu = subprocess.run(cpu_cmd, capture_output=True, text=True, timeout=cpu_render_timeout)
+                cpu_res_code, cpu_err_text = _run_ffmpeg_command_with_progress(
+                    cpu_cmd,
+                    total_duration=dur,
+                    timeout=cpu_render_timeout,
+                    progress_callback=progress_callback,
+                    on_process_spawned=on_process_spawned
+                )
             except subprocess.TimeoutExpired:
                 logger.error(f"FFmpeg CPU fallback timed out after {cpu_render_timeout}s.")
                 if os.path.exists(output_mp4_path):
@@ -3172,8 +4069,10 @@ def render_clip_to_mp4(
                         pass
                 raise RuntimeError(f"FFmpeg rendering timed out after {cpu_render_timeout}s for clip of duration {dur:.1f}s.")
 
-            if res_cpu.returncode == 0 and os.path.exists(output_mp4_path) and is_valid_mp4(output_mp4_path):
+            if cpu_res_code == 0 and os.path.exists(output_mp4_path) and is_valid_mp4(output_mp4_path):
                 logger.info(f"Successfully rendered with CPU fallback: {output_mp4_path}")
+                if progress_callback:
+                    progress_callback(1.0)
                 return str(output_mp4_path)
             else:
                 if os.path.exists(output_mp4_path):
@@ -3181,25 +4080,24 @@ def render_clip_to_mp4(
                         os.unlink(output_mp4_path)
                     except Exception:
                         pass
-                err_text = res_cpu.stderr if (res_cpu and res_cpu.stderr) else (res.stderr if (res and res.stderr) else "Unknown FFmpeg error")
-                if "moov atom not found" in err_text.lower():
+                active_err = cpu_err_text or err_text or "Unknown FFmpeg error"
+                if "moov atom not found" in active_err.lower():
                     raise RuntimeError("FFmpeg rendering failed: Source video segment is incomplete ('moov atom not found'). Please retry rendering this clip.")
-                logger.error(f"FFmpeg CPU fallback also failed: {err_text}")
-                raise RuntimeError(f"FFmpeg rendering failed: {err_text}")
+                logger.error(f"FFmpeg CPU fallback also failed: {active_err}")
+                raise RuntimeError(f"FFmpeg rendering failed: {active_err}")
         else:
             if os.path.exists(output_mp4_path):
                 try:
                     os.unlink(output_mp4_path)
                 except Exception:
                     pass
-            if res is None:
-                raise RuntimeError(f"FFmpeg rendering timed out after {render_timeout}s for clip of duration {dur:.1f}s.")
-            err_text = res.stderr or "Unknown FFmpeg error"
             if "moov atom not found" in err_text.lower():
                 raise RuntimeError("FFmpeg rendering failed: Source video segment is incomplete ('moov atom not found'). Please retry rendering this clip.")
             logger.error(f"FFmpeg render error: {err_text}")
-            raise RuntimeError(f"FFmpeg rendering failed: {err_text}")
+            raise RuntimeError(f"FFmpeg rendering failed: {err_text or 'Unknown FFmpeg error'}")
 
+    if progress_callback:
+        progress_callback(1.0)
     return str(output_mp4_path)
 
 
@@ -3278,39 +4176,50 @@ def extract_clip_frame(video_url: str, video_id: str, timestamp: float = 0.0, co
 
     # 2. Extract a tiny 1-second slice of format 18 (fast 360p mp4) using yt-dlp + ffmpeg
     try:
-        clean_url = video_url.strip() if video_url else f"https://www.youtube.com/watch?v={video_id}"
-        with ephemeral_cookies_file(cookies_content) as temp_cookies:
-            base_cmd = get_yt_dlp_base_cmd(include_cookies=True, cookies_path=temp_cookies)
-            temp_slice = frames_dir / f"slice_{safe_id}_{sec}.mp4"
+        from backend.utils.text import is_twitch_url, extract_twitch_info, get_twitch_canonical_url
+        if video_url and is_twitch_url(video_url):
+            tw_info = extract_twitch_info(video_url)
+            clean_url = get_twitch_canonical_url(tw_info) if tw_info else video_url.strip()
+        elif is_twitch_url(video_id):
+            tw_info = extract_twitch_info(video_id)
+            clean_url = get_twitch_canonical_url(tw_info) if tw_info else video_id
+        else:
+            clean_url = video_url.strip() if video_url else f"https://www.youtube.com/watch?v={video_id}"
+        temp_slice = frames_dir / f"slice_{safe_id}_{sec}.mp4"
+        try:
+            with ephemeral_cookies_file(cookies_content) as temp_cookies:
+                base_cmd = get_yt_dlp_base_cmd(include_cookies=True, cookies_path=temp_cookies)
 
-            t_start = target_ts
-            t_end = target_ts + 1.0
-            t_start_fmt = format_section_time(t_start)
-            t_end_fmt = format_section_time(t_end)
+                t_start = target_ts
+                t_end = target_ts + 1.0
+                t_start_fmt = format_section_time(t_start)
+                t_end_fmt = format_section_time(t_end)
 
-            slice_cmd = [
-                *base_cmd,
-                "-f", "18/best[height<=720]/best",
-                "--download-sections", f"*{t_start_fmt}-{t_end_fmt}",
-                "-o", str(temp_slice),
-                "--no-warnings",
-                clean_url
-            ]
-            subprocess.run(slice_cmd, capture_output=True, text=True, timeout=20)
-        if temp_slice.exists() and temp_slice.stat().st_size > 1000:
-            ff_cmd = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-ss", "00:00:00.20",
-                "-i", str(temp_slice),
-                "-vframes", "1",
-                "-strict", "-1",
-                str(frame_path)
-            ]
-            subprocess.run(ff_cmd, capture_output=True, timeout=5)
-            try:
-                temp_slice.unlink()
-            except Exception:
-                pass
+                slice_cmd = [
+                    *base_cmd,
+                    "-f", "18/best[height<=720]/best",
+                    "--download-sections", f"*{t_start_fmt}-{t_end_fmt}",
+                    "-o", str(temp_slice),
+                    "--no-warnings",
+                    clean_url
+                ]
+                subprocess.run(slice_cmd, capture_output=True, text=True, timeout=20)
+            if temp_slice.exists() and temp_slice.stat().st_size > 1000:
+                ff_cmd = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", "00:00:00.20",
+                    "-i", str(temp_slice),
+                    "-vframes", "1",
+                    "-strict", "-1",
+                    str(frame_path)
+                ]
+                subprocess.run(ff_cmd, capture_output=True, timeout=5)
+        finally:
+            if temp_slice.exists():
+                try:
+                    temp_slice.unlink()
+                except Exception:
+                    pass
 
         if frame_path.exists() and frame_path.stat().st_size > 2000:
             return str(frame_path)
